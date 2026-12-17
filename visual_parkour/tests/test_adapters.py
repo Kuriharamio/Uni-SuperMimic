@@ -1,0 +1,9 @@
+from pathlib import Path
+
+
+def test_g1_adapter_imports_without_loading_optional_simulator():
+    # Importing the adapter must not import MuJoCo or require downloaded meshes.
+    import unisupermimic_parkour.adapters as adapters
+
+    assert callable(adapters.build_g1_analytic_camera)
+    assert Path(adapters.__file__).exists()
