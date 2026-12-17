@@ -5,7 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
 from unisupermimic_parkour.evaluation import (
+    Commander,
+    CommanderActorRunner,
+    CommanderCfg,
     CommanderUnsupportedError,
     EvaluationData,
     evaluate_clock,
@@ -13,7 +17,7 @@ from unisupermimic_parkour.evaluation import (
 )
 from unisupermimic_parkour.terrain.boxes import padding_boxes
 
-from unisupermimic.contracts import STATE_KEY, TRANSITION_KEY
+from unisupermimic.contracts import STATE_KEY, TRANSITION_KEY, TensorSpec
 
 
 class _Codec:
@@ -30,6 +34,36 @@ class _Codec:
             empty,
             empty,
         )
+
+
+class _RunnerMdp:
+    history_length = 1
+    obs_dim = 1
+    codec = _Codec()
+    aux_schema = {
+        "f": TensorSpec((), torch.int64),
+        "terrain_id": TensorSpec((), torch.int64),
+    }
+
+    def observe(self, state, previous_action, context, aux):
+        del previous_action, context, aux
+        return state[0].new_zeros(state[0].shape[0], 1)
+
+    def goal(self, state, aux):
+        del aux
+        return state[0].new_zeros(state[0].shape[0], 16)
+
+
+class _CapturingActor(nn.Module):
+    def forward(self, history: torch.Tensor, goal: torch.Tensor) -> torch.Tensor:
+        del history
+        self.goal = goal.clone()
+        return goal.new_zeros(goal.shape[0], 1)
+
+
+class _FrameHook:
+    def set_evaluation_frames(self, frames: torch.Tensor) -> None:
+        self.frames = frames.clone()
 
 
 class _Motion:
@@ -65,6 +99,7 @@ class _FakeEnv:
         )
         self.supermimic_mdp = SimpleNamespace(codec=_Codec(), tracking_mdp=tracking)
         self.parkour_evaluation_data = data
+        self.visual_command = self
         self.frames = torch.zeros(self.num_envs, dtype=torch.long)
         self.clip_ids = torch.zeros(self.num_envs, dtype=torch.long)
         self.terrain_ids = torch.zeros(self.num_envs, dtype=torch.long)
@@ -108,6 +143,9 @@ class _FakeEnv:
         self.state = self._current()
         return {}, self.state.info
 
+    def set_evaluation_frames(self, frames: torch.Tensor) -> None:
+        self.frames.copy_(frames)
+
     def step(self, actions: torch.Tensor) -> _State:
         assert actions.shape == (self.num_envs, 1)
         before = self.frames.clone()
@@ -150,6 +188,40 @@ class _ZeroPolicy:
         return torch.zeros(2, 1)
 
 
+class _FakeCommanderPolicy(_ZeroPolicy):
+    def __init__(self, env: _FakeEnv) -> None:
+        self.env = env
+        self.route_frame = torch.zeros(env.num_envs, dtype=torch.long)
+
+    def configure(
+        self,
+        path: torch.Tensor,
+        heading: torch.Tensor,
+        commands: torch.Tensor,
+        lengths: torch.Tensor,
+        obstacles: object,
+        starts: torch.Tensor,
+    ) -> None:
+        del path, heading, commands, obstacles
+        self.lengths = lengths
+        self.starts = starts
+        self.route_frame.fill_(-1)
+
+    def act(self, record: object) -> torch.Tensor:
+        del record
+        self.route_frame.copy_(torch.minimum(self.route_frame + 1, self.lengths - 1))
+        self.env.set_evaluation_frames(self.starts + self.route_frame)
+        return torch.zeros(2, 1)
+
+
+class _StuckCommanderPolicy(_FakeCommanderPolicy):
+    def act(self, record: object) -> torch.Tensor:
+        del record
+        self.route_frame.zero_()
+        self.env.set_evaluation_frames(self.starts)
+        return torch.zeros(2, 1)
+
+
 def _data() -> EvaluationData:
     lengths = torch.tensor([5, 3, 6])
     starts = torch.tensor([0, 5, 8])
@@ -168,6 +240,10 @@ def _data() -> EvaluationData:
         lengths=lengths,
         reference_position=reference,
         reference_rotation_zz=torch.ones(reference.shape[0]),
+        reference_heading=torch.zeros(reference.shape[0]),
+        directions=torch.nn.functional.one_hot(
+            torch.ones(reference.shape[0], dtype=torch.long), 15
+        ).float(),
         terrain_boxes=boxes,
     )
 
@@ -190,6 +266,84 @@ def test_clock_rollout_handles_lengths_autoreset_s1_and_zero_obstacle_exclusion(
     assert fallen["requested_frame"] == fallen["last_frame"]
 
 
-def test_commander_fails_closed_instead_of_reusing_clock() -> None:
-    with pytest.raises(CommanderUnsupportedError, match="refusing to report clock"):
-        evaluate_commander()
+def test_commander_rollout_uses_progress_reference_and_keeps_official_score() -> None:
+    env = _FakeEnv(_data())
+    result = evaluate_commander(env, _FakeCommanderPolicy(env))
+    assert result["mode"] == "commander"
+    assert result["crossed_all_on_feet"] == 1
+    assert result["unfinished"] == 0
+    assert all(row["step_limit"] > row["full_transitions"] for row in result["per_clip"].values())
+
+
+def test_commander_time_limit_marks_routes_unfinished() -> None:
+    env = _FakeEnv(_data())
+    result = evaluate_commander(env, _StuckCommanderPolicy(env))
+    assert result["unfinished"] == 3
+    assert {row["end_reason"] for row in result["per_clip"].values()} == {"time_limit"}
+    assert all(row["transitions"] == row["step_limit"] for row in result["per_clip"].values())
+
+
+def test_commander_fails_closed_without_public_reference_hook() -> None:
+    env = _FakeEnv(_data())
+    del env.visual_command
+    with pytest.raises(CommanderUnsupportedError, match="set_evaluation_frames"):
+        evaluate_commander(env, _FakeCommanderPolicy(env))
+
+
+def test_official_commander_steers_back_to_route() -> None:
+    cfg = CommanderCfg(smooth=0.0)
+    x = 0.02 * torch.arange(6, dtype=torch.float32)
+    path = torch.stack((x, torch.zeros(6)), dim=-1)[None]
+    heading = torch.zeros(1, 6)
+    commands = torch.ones(1, 6, dtype=torch.long)
+    lengths = torch.tensor([6])
+    empty = torch.zeros(1, 0, dtype=torch.bool)
+    obstacles = SimpleNamespace(
+        exists=empty,
+        first=torch.zeros(1, 0, dtype=torch.long),
+        last=torch.zeros(1, 0, dtype=torch.long),
+    )
+    commander = Commander(cfg, 0.02, "cpu")
+    commander.reset(path, heading, commands, lengths, obstacles)
+    _, command = commander(torch.tensor([[0.0, 1.0]]), torch.zeros(1))
+    assert command.item() == 4
+
+
+def test_commander_actor_runner_overrides_direction_and_calls_public_frame_hook() -> None:
+    actor = _CapturingActor()
+    hook = _FrameHook()
+    runner = CommanderActorRunner(
+        actor,
+        _RunnerMdp(),
+        hook,
+        1,
+        cfg=CommanderCfg(),
+        device="cpu",
+        action_clip=None,
+    )
+    x = 0.02 * torch.arange(4, dtype=torch.float32)
+    path = torch.stack((x, torch.zeros(4)), dim=-1)[None]
+    empty = torch.zeros(1, 0, dtype=torch.bool)
+    obstacles = SimpleNamespace(
+        exists=empty,
+        first=torch.zeros(1, 0, dtype=torch.long),
+        last=torch.zeros(1, 0, dtype=torch.long),
+    )
+    runner.configure(
+        path,
+        torch.zeros(1, 4),
+        torch.ones(1, 4, dtype=torch.long),
+        torch.tensor([4]),
+        obstacles,
+        torch.tensor([10]),
+    )
+    rotation = torch.eye(3).flatten()[None]
+    record = {
+        "s": torch.cat((torch.tensor([[0.0, 0.0, 1.0]]), rotation), dim=-1),
+        "f": torch.tensor([10]),
+        "terrain_id": torch.tensor([8]),
+    }
+    runner.restart(record)
+    runner.act(record)
+    assert hook.frames.tolist() == [10]
+    assert actor.goal[0, -15:].argmax().item() == 1

@@ -1,9 +1,8 @@
 """Evaluate a light ``ckpt_*.pt`` on the held-out Parkour16 clips.
 
-Clock mode is fully implemented with one rollout per clip, terrain variant 8,
-and the deployed 100% vision policy. Commander mode deliberately fails closed:
-the current public MDP contract has no lossless robot-progress command/reference
-hook, so this entrypoint never substitutes clock commands for commander results.
+Clock and commander modes play each clip once on terrain variant 8 with the
+deployed 100% vision policy. Commander mode follows robot progress and advances
+the environment scoring reference through its public evaluation-only hook.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ import torch.nn as nn
 from unisupermimic import ALGORITHM, CHECKPOINT_FORMAT, ActorRunner
 from unisupermimic.contracts import spec_mismatches, task_spec
 
-from ..evaluation import evaluate_clock, evaluate_commander
+from ..evaluation import CommanderActorRunner, CommanderCfg, evaluate_clock, evaluate_commander
 from ..mdp.visual import DIRECTION_DIM, REFERENCE_GOAL_DIM
 from ..models.factory import build_visual_actor
 from .train import _load_factory
@@ -108,19 +107,33 @@ def build_deployed_actor(env: Any, checkpoint: Mapping[str, Any]) -> nn.Module:
 
 def evaluate_checkpoint(env: Any, checkpoint: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
     """Evaluate one already-loaded light checkpoint in the requested official mode."""
-    if mode == "commander":
-        return evaluate_commander(env, checkpoint)
-    if mode != "clock":
+    if mode not in {"clock", "commander"}:
         raise ValueError("mode must be 'clock' or 'commander'")
     actor = build_deployed_actor(env, checkpoint)
-    runner = ActorRunner(
-        actor,
-        env.supermimic_mdp,
-        env.num_envs,
-        device=env.device,
-        action_clip=checkpoint["config"].get("action_clip"),
-    )
-    result = cast(dict[str, Any], evaluate_clock(env, runner))
+    action_clip = checkpoint["config"].get("action_clip")
+    if mode == "clock":
+        runner = ActorRunner(
+            actor,
+            env.supermimic_mdp,
+            env.num_envs,
+            device=env.device,
+            action_clip=action_clip,
+        )
+        result = cast(dict[str, Any], evaluate_clock(env, runner))
+    else:
+        command = getattr(env, "visual_command", None)
+        if command is None:
+            raise TypeError("commander evaluation requires env.visual_command")
+        commander_runner = CommanderActorRunner(
+            actor,
+            env.supermimic_mdp,
+            command,
+            env.num_envs,
+            cfg=CommanderCfg(),
+            device=env.device,
+            action_clip=action_clip,
+        )
+        result = evaluate_commander(env, commander_runner)
     result.update(
         {
             "checkpoint_iteration": int(checkpoint["iteration"]),
@@ -145,8 +158,6 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mode", choices=("clock", "commander"), default="clock")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    if args.mode == "commander":
-        evaluate_commander()
 
     checkpoint = load_light_checkpoint(args.checkpoint)
     env = _load_factory(args.env_factory)()

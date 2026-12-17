@@ -1,6 +1,8 @@
 """Official visual-parkour evaluation helpers."""
 
+from .commander import Commander, CommanderCfg
 from .rollout import (
+    CommanderActorRunner,
     CommanderUnsupportedError,
     EvaluationData,
     evaluate_clock,
@@ -15,6 +17,9 @@ from .score import (
 )
 
 __all__ = [
+    "Commander",
+    "CommanderActorRunner",
+    "CommanderCfg",
     "CommanderUnsupportedError",
     "EvaluationData",
     "average_clock_commander",

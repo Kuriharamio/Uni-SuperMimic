@@ -4,14 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 import torch
+import torch.nn as nn
 
-from unisupermimic.contracts import STATE_KEY, TRANSITION_KEY
+from unisupermimic import ObservationHistory
+from unisupermimic.contracts import (
+    STATE_KEY,
+    TRANSITION_KEY,
+    aux_specs,
+    mdp_dynamics_action,
+)
 from unisupermimic.contracts.geometry import quat_to_mat
 
-from ..terrain.crossing import Crossings, find_obstacles
+from ..terrain.crossing import Crossings, Obstacles, find_obstacles
+from .commander import Commander, CommanderCfg
 from .score import crossed_all_on_feet
 
 OFFICIAL_VARIANT = 8
@@ -32,6 +40,110 @@ class EvaluationPolicy(Protocol):
     def act(self, record: Mapping[str, torch.Tensor]) -> torch.Tensor: ...
 
 
+class CommanderEvaluationPolicy(EvaluationPolicy, Protocol):
+    """Evaluation policy that also owns commander route progress."""
+
+    route_frame: torch.Tensor
+
+    def configure(
+        self,
+        path: torch.Tensor,
+        heading: torch.Tensor,
+        commands: torch.Tensor,
+        lengths: torch.Tensor,
+        obstacles: Obstacles,
+        starts: torch.Tensor,
+    ) -> None: ...
+
+
+class CommanderActorRunner:
+    """Run the vision actor with official robot-progress commands and reference."""
+
+    def __init__(
+        self,
+        actor: nn.Module,
+        mdp: Any,
+        command: Any,
+        num_envs: int,
+        *,
+        cfg: CommanderCfg,
+        device: str | torch.device,
+        action_clip: float | None,
+        step_dt: float = 0.02,
+    ) -> None:
+        self.actor = actor
+        self.mdp = mdp
+        self.command = command
+        self.device = torch.device(device)
+        self.action_clip = action_clip
+        self.history = ObservationHistory(num_envs, mdp.history_length, mdp.obs_dim, self.device)
+        self._aux_names = tuple(aux_specs(mdp))
+        self.commander = Commander(cfg, step_dt, self.device)
+        self.starts = torch.zeros(num_envs, dtype=torch.long, device=self.device)
+        self.route_frame = torch.zeros_like(self.starts)
+        self.command_index = torch.zeros_like(self.starts)
+
+    def configure(
+        self,
+        path: torch.Tensor,
+        heading: torch.Tensor,
+        commands: torch.Tensor,
+        lengths: torch.Tensor,
+        obstacles: Obstacles,
+        starts: torch.Tensor,
+    ) -> None:
+        """Bind one chunk's padded routes before its public clip-first reset."""
+        self.commander.reset(path, heading, commands, lengths, obstacles)
+        self.starts.copy_(starts)
+        self.route_frame.zero_()
+        self.command_index.copy_(commands[:, 0])
+
+    def _aux(self, record: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return {name: record[name] for name in self._aux_names}
+
+    def _observation(self, record: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        state = self.mdp.codec.unflatten(record["s"])
+        return self.mdp.observe(
+            state, record.get("a_prev"), record.get("xi"), self._aux(record)
+        ).to(self.device)
+
+    def restart(self, record: Mapping[str, torch.Tensor]) -> None:
+        self.command.set_evaluation_frames(self.starts)
+        patched = {**record, "f": self.starts}
+        self.history.fill_(self._observation(patched))
+
+    def act(self, record: Mapping[str, torch.Tensor]) -> torch.Tensor:
+        state = self.mdp.codec.unflatten(record["s"])
+        rotation = state[1]
+        yaw = torch.atan2(rotation[:, 1, 0], rotation[:, 0, 0])
+        frame, index = self.commander(state[0][:, :2], yaw)
+        self.route_frame.copy_(frame)
+        self.command_index.copy_(index)
+        # The environment evaluates reward/termination at ``f + 1``. Keep the
+        # pre-step frame below the clip terminal even when Commander has already
+        # reached its final route point, or the final clip indexes past the motion table.
+        step_frame = torch.minimum(frame, (self.commander.last - 1).clamp(min=0))
+        evaluation_frames = self.starts + step_frame
+        self.command.set_evaluation_frames(evaluation_frames)
+        patched = {**record, "f": evaluation_frames}
+        aux = self._aux(patched)
+        history = self.history.push(self._observation(patched))
+        goal = self.mdp.goal(state, aux)
+        if goal is None or goal.shape[-1] < 15:
+            raise ValueError("commander requires a visual goal ending in a 15D direction command")
+        goal = goal.to(self.device).clone()
+        goal[:, -15:] = torch.nn.functional.one_hot(index, 15).to(goal.dtype)
+        if getattr(self.actor, "uses_aux", False):
+            actor_with_aux = cast(Any, self.actor)
+            output = actor_with_aux(history, goal, aux)
+        else:
+            output = self.actor(history, goal)
+        if self.action_clip is not None:
+            output = output.clamp(-self.action_clip, self.action_clip)
+        action, _ = mdp_dynamics_action(self.mdp, state, output, aux)
+        return action
+
+
 @dataclass(frozen=True)
 class EvaluationData:
     """Public, tensor-only clip metadata needed by official scoring."""
@@ -41,6 +153,8 @@ class EvaluationData:
     lengths: torch.Tensor
     reference_position: torch.Tensor
     reference_rotation_zz: torch.Tensor
+    reference_heading: torch.Tensor
+    directions: torch.Tensor
     terrain_boxes: torch.Tensor
     control_dt: float = 0.02
     split: str = "test"
@@ -55,8 +169,13 @@ class EvaluationData:
             raise ValueError("clip names, starts and lengths must align")
         if self.reference_position.ndim != 2 or self.reference_position.shape[-1] != 3:
             raise ValueError("reference_position must have shape (frames, 3)")
-        if self.reference_rotation_zz.shape != (self.reference_position.shape[0],):
+        frame_count = self.reference_position.shape[0]
+        if self.reference_rotation_zz.shape != (frame_count,):
             raise ValueError("reference_rotation_zz must have shape (frames,)")
+        if self.reference_heading.shape != (frame_count,):
+            raise ValueError("reference_heading must have shape (frames,)")
+        if self.directions.shape != (frame_count, 15):
+            raise ValueError("directions must have shape (frames, 15)")
         if self.terrain_boxes.ndim != 4 or self.terrain_boxes.shape[0] != clip_count:
             raise ValueError("terrain_boxes must have shape (clips, variants, boxes, 10)")
         if self.terrain_boxes.shape[-1] != 10:
@@ -118,6 +237,8 @@ def evaluation_data_from_env(env: Any) -> EvaluationData:
         lengths=dataset.clip_lengths,
         reference_position=root[:, :3],
         reference_rotation_zz=rotations[:, 2, 2],
+        reference_heading=torch.atan2(rotations[:, 1, 0], rotations[:, 0, 0]),
+        directions=dataset.directions,
         terrain_boxes=dataset.terrain_boxes,
         control_dt=0.02,
         split=split,
@@ -161,13 +282,19 @@ def _reset_to_variant(
     raise RuntimeError("could not assign official terrain variant 8 after 64 public resets")
 
 
-def _reference_paths(
+def _reference_frames(
     data: EvaluationData, clip_ids: torch.Tensor, device: torch.device
 ) -> torch.Tensor:
     starts = data.starts.to(device)[clip_ids]
     lengths = data.lengths.to(device)[clip_ids]
     offsets = torch.arange(int(lengths.max().item()), device=device)
-    frames = starts[:, None] + torch.minimum(offsets, lengths[:, None] - 1)
+    return starts[:, None] + torch.minimum(offsets, lengths[:, None] - 1)
+
+
+def _reference_paths(
+    data: EvaluationData, clip_ids: torch.Tensor, device: torch.device
+) -> torch.Tensor:
+    frames = _reference_frames(data, clip_ids, device)
     return data.reference_position.to(device)[frames, :2]
 
 
@@ -238,8 +365,8 @@ def _finalize_rows(
         return
     last = chunk.starts + chunk.lengths - 1
     at_end = requested >= last
-    reference_final = data.reference_position.to(positions.device)[last, :2]
-    distance = (positions[:, :2] - reference_final).norm(dim=-1)
+    reference_target = data.reference_position.to(positions.device)[requested, :2]
+    distance = (positions[:, :2] - reference_target).norm(dim=-1)
     completed = at_end & ~off & (distance < GOAL_RADIUS_METRES)
     chunk.finished[rows] = at_end[rows]
     chunk.failed[rows] = ~completed[rows]
@@ -258,23 +385,30 @@ def _finalize_rows(
 
 
 @torch.no_grad()
-def evaluate_clock(
+def _evaluate(
     env: Any,
     policy: EvaluationPolicy,
     *,
-    data: EvaluationData | None = None,
+    data: EvaluationData | None,
+    mode: str,
+    commander_cfg: CommanderCfg | None = None,
 ) -> dict[str, Any]:
-    """Play each held-out clip once and return official crossing JSON data.
-
-    The landing state is always read from transition ``s1``. This is essential
-    because UniLab publishes the post-autoreset state under ``STATE_KEY`` on the
-    same step that a clip ends.
-    """
+    """Shared clock/commander rollout using each transition's pre-autoreset ``s1``."""
     data = evaluation_data_from_env(env) if data is None else data
     if data.split != "test":
         raise ValueError("official evaluation only accepts the held-out test split")
     if not hasattr(env, "reset_to_frames"):
-        raise TypeError("clock evaluation requires public reset_to_frames support")
+        raise TypeError("official evaluation requires public reset_to_frames support")
+    if mode == "commander":
+        command = getattr(env, "visual_command", None)
+        if command is None or not callable(getattr(command, "set_evaluation_frames", None)):
+            raise CommanderUnsupportedError(
+                "commander evaluation requires visual_command.set_evaluation_frames"
+            )
+        if not callable(getattr(policy, "configure", None)) or not hasattr(policy, "route_frame"):
+            raise TypeError("commander evaluation policy must expose configure and route_frame")
+        if commander_cfg is None:
+            raise TypeError("commander evaluation requires CommanderCfg")
     mdp = env.supermimic_mdp
     device = torch.device(env.device)
     num_clips = len(data.names)
@@ -288,6 +422,17 @@ def evaluate_clock(
         valid_ids = torch.arange(lo, lo + valid_count, dtype=torch.long, device=device)
         clip_ids = torch.cat((valid_ids, valid_ids[:1].expand(num_envs - valid_count)))
         chunk = _new_chunk(data, clip_ids, valid_count, device)
+        if mode == "commander":
+            commander_policy = cast(CommanderEvaluationPolicy, policy)
+            frames = _reference_frames(data, clip_ids, device)
+            commander_policy.configure(
+                data.reference_position.to(device)[frames, :2],
+                data.reference_heading.to(device)[frames],
+                data.directions.to(device)[frames].argmax(dim=-1),
+                chunk.lengths,
+                chunk.crossings.obstacles,
+                chunk.starts,
+            )
         state = _reset_to_variant(
             env,
             chunk.starts,
@@ -305,16 +450,25 @@ def evaluate_clock(
         chunk.lost.copy_(initial_off)
         chunk.crossings.update(initial[0][..., :2], chunk.active)
 
-        max_transitions = int((chunk.lengths - 1).max().item())
+        limits = chunk.lengths - 1
+        if commander_cfg is not None:
+            limits = (chunk.lengths * commander_cfg.time_limit).ceil().long()
+        max_transitions = int(limits.max().item())
         for _ in range(max_transitions):
             if not bool(chunk.active.any()):
                 break
             current = state.info[STATE_KEY]
             expected = chunk.starts + chunk.transitions
-            current_frames = current["f"].to(device)
-            if not torch.equal(current_frames[chunk.active], expected[chunk.active]):
-                raise RuntimeError("active evaluation row left its requested clip/frame")
+            if mode == "clock":
+                current_frames = current["f"].to(device)
+                if not torch.equal(current_frames[chunk.active], expected[chunk.active]):
+                    raise RuntimeError("active evaluation row left its requested clip/frame")
             actions = policy.act(current)
+            if mode == "commander":
+                commander_policy = cast(CommanderEvaluationPolicy, policy)
+                expected = chunk.starts + torch.minimum(
+                    commander_policy.route_frame, (chunk.lengths - 2).clamp(min=0)
+                )
             state = env.step(actions)
             transition = state.info.get(TRANSITION_KEY)
             if transition is None:
@@ -340,7 +494,8 @@ def evaluate_clock(
             env_done = transition["done"].to(device).bool()
             hard = transition.get("term", torch.zeros_like(env_done)).to(device).bool()
             reached = requested >= chunk.starts + chunk.lengths - 1
-            ending = step_active & (env_done | reached)
+            expired = chunk.transitions >= limits
+            ending = step_active & (env_done | reached | expired)
             rows = ending.nonzero().flatten()
             _finalize_rows(
                 chunk,
@@ -353,6 +508,11 @@ def evaluate_clock(
                 hard,
                 env_done,
             )
+            if mode == "commander":
+                for row in (
+                    (ending & expired & ~reached & ~hard & ~env_done).nonzero().flatten().tolist()
+                ):
+                    chunk.end_reason[row] = "time_limit"
 
         remaining = chunk.active.nonzero().flatten()
         if remaining.numel():
@@ -386,6 +546,7 @@ def evaluate_clock(
                 "last_frame": int((chunk.starts[row] + chunk.lengths[row] - 1).item()),
                 "transitions": int(chunk.transitions[row].item()),
                 "full_transitions": int((chunk.lengths[row] - 1).item()),
+                "step_limit": int(limits[row].item()),
                 "return": float(chunk.returns[row].item()),
                 "obstacles": int(chunk.crossings.count[row].item()),
                 "crossed": int(chunk.crossings.crossed[row].item()),
@@ -399,7 +560,7 @@ def evaluate_clock(
 
     obstacle_rows = [row for row in per_clip.values() if row["obstacles"] > 0]
     return {
-        "mode": "clock",
+        "mode": mode,
         "interface": "vision",
         "vision_policy_fraction": 1.0,
         "split": "test",
@@ -410,23 +571,41 @@ def evaluate_clock(
         "crossed_all_on_feet": sum(row["crossed_all_on_feet"] for row in obstacle_rows),
         "failed": sum(row["failed"] for row in per_clip.values()),
         "lost": sum(row["lost"] for row in per_clip.values()),
+        "unfinished": sum(not row["finished"] for row in per_clip.values()),
         "per_clip": per_clip,
     }
 
 
-def evaluate_commander(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    """Fail closed until robot-progress steering exists in the public MDP contract."""
-    del args, kwargs
-    raise CommanderUnsupportedError(
-        "commander evaluation is unavailable: the current public MDP contract cannot replace "
-        "direction commands and advance the scoring reference by robot progress without mutating "
-        "task internals; refusing to report clock results as commander results"
+def evaluate_clock(
+    env: Any,
+    policy: EvaluationPolicy,
+    *,
+    data: EvaluationData | None = None,
+) -> dict[str, Any]:
+    """Play every held-out clip once with its recorded clock commands."""
+    return cast(dict[str, Any], _evaluate(env, policy, data=data, mode="clock"))
+
+
+def evaluate_commander(
+    env: Any,
+    policy: CommanderEvaluationPolicy,
+    *,
+    cfg: CommanderCfg | None = None,
+    data: EvaluationData | None = None,
+) -> dict[str, Any]:
+    """Play every held-out clip with official robot-progress steering."""
+    cfg = cfg or CommanderCfg()
+    return cast(
+        dict[str, Any],
+        _evaluate(env, policy, data=data, mode="commander", commander_cfg=cfg),
     )
 
 
 __all__ = [
     "CROSSING_BEYOND_METRES",
     "CROSSING_GAP_SECONDS",
+    "CommanderActorRunner",
+    "CommanderEvaluationPolicy",
     "CommanderUnsupportedError",
     "EvaluationData",
     "EvaluationPolicy",

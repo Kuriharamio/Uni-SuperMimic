@@ -233,6 +233,22 @@ class VisualParkourCommand(SuperMimicCommand):
             raise ValueError("visual parkour goal is a single sensed depth+direction goal")
         return self.mdp.goal(self.state(), self._visual_aux())
 
+    @torch.no_grad()
+    def set_evaluation_frames(self, frames: torch.Tensor) -> None:
+        """Move eval rows' scoring reference without resetting physics or terrain."""
+        if not self.eval_mode:
+            raise RuntimeError("reference progress can only be overridden in eval_mode")
+        if frames.shape != (self.num_envs,) or frames.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                f"evaluation frames must be an integer tensor of shape ({self.num_envs},)"
+            )
+        frames = frames.to(device=self._device, dtype=torch.int64)
+        if bool((frames < 0).any()) or bool((frames >= self.motion.num_frames).any()):
+            raise ValueError("evaluation frames are outside the motion library")
+        self.f.copy_(frames)
+        self.terrain_command.frames.copy_(frames)
+        self.terrain_command.clip_ids.copy_(self.terrain_command.dataset.clip_ids(frames))
+
     def reset(
         self, env_ids: torch.Tensor | ResetSelection | None = None, *, publish_metrics: bool = True
     ) -> dict[str, float]:
