@@ -543,6 +543,7 @@ def test_hydra_materializes_supermimic_manager_configs() -> None:
     assert command_cfg.mjcf_path == "g1.xml"
     assert command_cfg.eval_mode is False
     assert command_cfg.gamma == 0.99
+    assert command_cfg.return_sampler is None
     assert command_cfg.max_episode_steps == 500
     assert command_cfg.w_amp == 1.2
     assert command_cfg.w_speed == 0.8

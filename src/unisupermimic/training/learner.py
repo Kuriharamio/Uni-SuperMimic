@@ -482,8 +482,16 @@ class SuperMimicLearner:
         # whose parameters, buffers and state it trains, snapshots and checkpoints.
         self.actor: SuperMimicActor = actor
         self.actor_module = cast(nn.Module, actor).to(self.device)
-        # An actor with input normalizers defines ``update_normalizers``; bound once.
+        # Optional actor hooks are bound once. Auxiliary losses are read after every
+        # imagined actor call and joined to the policy objective in the same backward.
         self._update_actor_normalizers = getattr(self.actor, "update_normalizers", None)
+        self._actor_auxiliary_loss = cast(
+            "Callable[[], torch.Tensor] | None", getattr(self.actor, "auxiliary_loss", None)
+        )
+        self._actor_auxiliary_stats = cast(
+            "Callable[[], Mapping[str, torch.Tensor]] | None",
+            getattr(self.actor, "auxiliary_stats", None),
+        )
         self.critic = Critic(
             self._critic_input_dim(),
             config.critic_hidden,
@@ -1030,7 +1038,15 @@ class SuperMimicLearner:
         aux = _aux_of(transition, self._aux_names)
         self.wm.in_norm.update(self.wm.inputs(initial, transition["a"], context, aux))
         self.wm.out_norm.update(self.codec.targets(initial, next_state))
-        self.wm.inc_norm.update(self.codec.increments(initial, next_state))
+        # An optional codec hook supports an error space wider than the network
+        # output while preserving the original increment statistics by default.
+        error_statistics = getattr(self.codec, "error_statistics", None)
+        errors = (
+            self.codec.increments(initial, next_state)
+            if error_statistics is None
+            else error_statistics(initial, next_state)
+        )
+        self.wm.inc_norm.update(errors)
         if self._dev_stats is not None:
             # The same statistics as the appends below, accumulated on the device: no
             # ``float()`` and no host branch, so the host runs on without waiting for the
@@ -1289,6 +1305,7 @@ class SuperMimicLearner:
         goal = self.mdp.goal(state, aux)
         initial_state = state
         states, actions, previous_actions, all_aux = [], [], [], []
+        auxiliary_losses: list[torch.Tensor] = []
         for _ in range(self.config.horizon):
             if uses_previous:
                 previous_actions.append(previous_action)
@@ -1307,6 +1324,11 @@ class SuperMimicLearner:
                 )
             else:
                 state, previous_action, obs_hist, aux, goal = self._imag_step_fn(*step_args)
+            if self._actor_auxiliary_loss is not None:
+                auxiliary_loss = self._actor_auxiliary_loss()
+                if not isinstance(auxiliary_loss, torch.Tensor):
+                    raise TypeError("actor auxiliary_loss() must return a tensor")
+                auxiliary_losses.append(auxiliary_loss.mean())
             states.append(state)
             actions.append(previous_action)
             all_aux.append(aux)
@@ -1344,6 +1366,8 @@ class SuperMimicLearner:
             value_std=v_std,
         )
         loss = -objective.mean()
+        if auxiliary_losses:
+            loss = loss + torch.stack(auxiliary_losses).sum()
         self.opt_pi.zero_grad(set_to_none=set_to_none)
         loss.backward()
         return (
@@ -1545,6 +1569,18 @@ class SuperMimicLearner:
             grad_norm.detach(),
             survival.mean().detach(),
         )
+
+    def _actor_extra_metrics(self) -> dict[str, torch.Tensor]:
+        """Read optional scalar actor statistics after the policy rollout."""
+        if self._actor_auxiliary_stats is None:
+            return {}
+        metrics = dict(self._actor_auxiliary_stats())
+        for name, value in metrics.items():
+            if not isinstance(name, str):
+                raise TypeError("actor auxiliary_stats() names must be strings")
+            if not isinstance(value, torch.Tensor) or value.ndim != 0:
+                raise TypeError(f"actor auxiliary metric {name!r} must be a scalar tensor")
+        return metrics
 
     @torch.no_grad()
     def _update_ema(self) -> None:
@@ -2401,6 +2437,10 @@ class SuperMimicLearner:
                         grad_norm,
                         survival,
                     ) = self.policy_update()
+                    for name, value in self._actor_extra_metrics().items():
+                        if name in METRIC_NAMES:
+                            raise ValueError(f"duplicate actor auxiliary metric {name!r}")
+                        extra_metrics[name] = value
                     for update in self._extra_updates:
                         for name, value in update().items():
                             if name in METRIC_NAMES or name in extra_metrics:

@@ -204,6 +204,63 @@ def test_env_records_are_validated_against_the_contract(tmp_path) -> None:
     linear.collect(2)
 
 
+@pytest.mark.parametrize("imag_checkpoint", [False, True])
+def test_policy_objective_accumulates_actor_auxiliary_loss_over_horizon(
+    tmp_path, imag_checkpoint
+) -> None:
+    class AuxiliaryActor(LinearActor):
+        def __init__(self, value: float) -> None:
+            super().__init__()
+            self.value = value
+            self._auxiliary = torch.zeros(0)
+
+        def forward(self, obs_hist, goal):
+            output = super().forward(obs_hist, goal)
+            self._auxiliary = output.new_full((output.shape[0],), self.value)
+            return output
+
+        def auxiliary_loss(self):
+            return self._auxiliary
+
+        def auxiliary_stats(self):
+            return {"actor_bc": self._auxiliary.mean().detach()}
+
+    config = make_config(pi_opt="adam", no_critic=True, imag_checkpoint=imag_checkpoint)
+    actor = LinearActor()
+    auxiliary_actor = AuxiliaryActor(0.25)
+    auxiliary_actor.load_state_dict(actor.state_dict())
+    baseline = SuperMimicLearner(FakeEnv(), config, tmp_path / "baseline", actor=actor, seed=SEED)
+    with_auxiliary = SuperMimicLearner(
+        FakeEnv(), config, tmp_path / "auxiliary", actor=auxiliary_actor, seed=SEED
+    )
+    baseline.collect(3)
+    with_auxiliary.collect(3)
+    start, history = baseline._sample_valid_starts(config.pi_batch)
+
+    def policy_loss(learner):
+        context = start.get("xi")
+        normalized_context = None if context is None else learner.mdp.normalize_context(context)
+        return learner._pi_loss_grads(
+            start,
+            history,
+            normalized_context,
+            learner._v_mean,
+            learner._v_std,
+            set_to_none=True,
+            capturable=False,
+        )[0].detach()
+
+    baseline_loss = policy_loss(baseline)
+    auxiliary_loss = policy_loss(with_auxiliary)
+    torch.testing.assert_close(
+        auxiliary_loss - baseline_loss,
+        torch.tensor(config.horizon * auxiliary_actor.value),
+    )
+    torch.testing.assert_close(
+        with_auxiliary._actor_extra_metrics()["actor_bc"], torch.tensor(0.25)
+    )
+
+
 def test_collect_and_updates_run_on_cpu(tmp_path) -> None:
     learner = SuperMimicLearner(FakeEnv(), make_config(), tmp_path)
 
@@ -582,6 +639,33 @@ def test_tensorboard_backend_logs_real_metric_names(tmp_path) -> None:
         "Perf/sim_steps_per_s",
     }
     assert expected <= tags
+
+
+def test_tensorboard_logs_actor_auxiliary_metrics(tmp_path) -> None:
+    class AuxiliaryActor(LinearActor):
+        def __init__(self) -> None:
+            super().__init__()
+            self._auxiliary = torch.zeros(0)
+
+        def forward(self, obs_hist, goal):
+            output = super().forward(obs_hist, goal)
+            self._auxiliary = output.new_full((output.shape[0],), 0.25)
+            return output
+
+        def auxiliary_loss(self):
+            return self._auxiliary
+
+        def auxiliary_stats(self):
+            return {"actor_bc": self._auxiliary.mean().detach()}
+
+    learner = SuperMimicLearner(
+        FakeEnv(), make_config(pi_opt="adam"), tmp_path, actor=AuxiliaryActor()
+    )
+    learner.train(run=make_run(), sink=_quiet_logger(tmp_path, tensorboard=True))
+
+    accumulator = EventAccumulator(str(tmp_path))
+    accumulator.Reload()
+    assert "Auxiliary/actor_bc" in set(accumulator.Tags()["scalars"])
 
 
 def test_the_default_sink_writes_nothing(tmp_path) -> None:
