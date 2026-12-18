@@ -440,6 +440,20 @@ class SuperMimicLearner:
         # Whether the task's ``advance_aux`` reads the imagined step, and the
         # learner's own episode clock (``None`` while the environment publishes one).
         self._aux_step = bool(getattr(self.mdp, "aux_advance_reads_step", False))
+        per_step_enabled = config.compile or not bool(
+            getattr(self.mdp, "per_step_heads_require_compile", False)
+        )
+        self._reward_per_step = per_step_enabled and bool(
+            getattr(self.mdp, "reward_per_step", False)
+        )
+        self._reuse_critic_features = (
+            per_step_enabled
+            and not config.no_critic
+            and bool(getattr(self.mdp, "critic_features_per_step", False))
+        )
+        if hasattr(self.mdp, "_publish_critic_features"):
+            self.mdp._publish_critic_features = self._reuse_critic_features
+        self._critic_step_inputs: list[torch.Tensor] | None = None
         self._ep_step: torch.Tensor | None = None
         self._transition_checked = False
 
@@ -1306,6 +1320,9 @@ class SuperMimicLearner:
         initial_state = state
         states, actions, previous_actions, all_aux = [], [], [], []
         auxiliary_losses: list[torch.Tensor] = []
+        critic_inputs: list[torch.Tensor] = []
+        step_rewards: list[torch.Tensor] = []
+        step_dones: list[torch.Tensor] = []
         for _ in range(self.config.horizon):
             if uses_previous:
                 previous_actions.append(previous_action)
@@ -1324,6 +1341,8 @@ class SuperMimicLearner:
                 )
             else:
                 state, previous_action, obs_hist, aux, goal = self._imag_step_fn(*step_args)
+            if self._reuse_critic_features:
+                critic_inputs.append(getattr(self.mdp, "last_critic_features"))
             if self._actor_auxiliary_loss is not None:
                 auxiliary_loss = self._actor_auxiliary_loss()
                 if not isinstance(auxiliary_loss, torch.Tensor):
@@ -1332,29 +1351,48 @@ class SuperMimicLearner:
             states.append(state)
             actions.append(previous_action)
             all_aux.append(aux)
+            if self._reward_per_step:
+                reward, done = self._reward_term_fn(
+                    state,
+                    aux,
+                    cast(torch.Tensor, previous_action),
+                    cast(torch.Tensor, previous_actions[-1]) if uses_previous else None,
+                )
+                step_rewards.append(reward)
+                step_dones.append(done)
 
         def flatten(parts: list[torch.Tensor]) -> torch.Tensor:
             """Stack the horizon's tensors and flatten them into one batch."""
             return torch.stack(parts).flatten(0, 1)
 
-        all_states = state_stack(states)
-        flat_aux = {
-            name: flatten([step_aux[name] for step_aux in all_aux]) for name in self._aux_names
-        }
-        rewards, dones = self._batched_reward_term(
-            all_states,
-            flat_aux,
-            flatten(cast(list[torch.Tensor], actions)),
-            flatten(cast(list[torch.Tensor], previous_actions)) if uses_previous else None,
-        )
-        rewards = rewards.view(self.config.horizon, batch_size)
-        dones = dones.view(self.config.horizon, batch_size)
+        if self._reward_per_step:
+            rewards, dones = torch.stack(step_rewards), torch.stack(step_dones)
+        else:
+            all_states = state_stack(states)
+            flat_aux = {
+                name: flatten([step_aux[name] for step_aux in all_aux]) for name in self._aux_names
+            }
+            rewards, dones = self._batched_reward_term(
+                all_states,
+                flat_aux,
+                flatten(cast(list[torch.Tensor], actions)),
+                flatten(cast(list[torch.Tensor], previous_actions)) if uses_previous else None,
+            )
+            rewards = rewards.view(self.config.horizon, batch_size)
+            dones = dones.view(self.config.horizon, batch_size)
         detached_rewards, detached_dones = rewards.detach(), dones.detach()
-        bootstrap = (
-            None
-            if self.config.no_critic
-            else self.critic(self._critic_input_fn(state, aux, normalized_context))
+        final_critic_input = (
+            None if self.config.no_critic else self._critic_input_fn(state, aux, normalized_context)
         )
+        if self._reuse_critic_features and final_critic_input is not None:
+            # Each WM call publishes features for its pre-transition state. Across
+            # the horizon those are start..step(H-1); only the final landing state
+            # remains to compute here.
+            critic_inputs.append(final_critic_input)
+            self._critic_step_inputs = critic_inputs
+        else:
+            self._critic_step_inputs = None
+        bootstrap = None if final_critic_input is None else self.critic(final_critic_input)
         objective, survival, reward_sum = survival_weighted_objective(
             rewards,
             dones,
@@ -1497,27 +1535,33 @@ class SuperMimicLearner:
         value_loss = torch.zeros((), device=self.device)
         if not self.config.no_critic:
             with torch.no_grad():
-                critic_states = state_rollout(initial_state, states)
-                # Time-major like ``critic_states``: the start, then every imagined
-                # step, each over the batch. Only those two axes are flattened, so an
-                # auxiliary tensor keeps its per-state shape beside its state's row.
-                critic_aux = {
-                    name: torch.cat(
-                        (start[name].unsqueeze(0), torch.stack([step[name] for step in all_aux])),
-                        0,
-                    ).flatten(0, 1)
-                    for name in self._aux_names
-                }
-                critic_context = (
-                    None
-                    if normalized_context is None
-                    else normalized_context.unsqueeze(0)
-                    .expand(self.config.horizon + 1, -1, -1)
-                    .flatten(0, 1)
-                )
-                critic_input = self._batched_critic_input(
-                    critic_states, critic_aux, critic_context
-                ).view(self.config.horizon + 1, batch_size, -1)
+                if self._critic_step_inputs is not None:
+                    critic_input = torch.stack(self._critic_step_inputs)
+                else:
+                    critic_states = state_rollout(initial_state, states)
+                    # Time-major like ``critic_states``: the start, then every imagined
+                    # step, each over the batch. Only those two axes are flattened, so an
+                    # auxiliary tensor keeps its per-state shape beside its state's row.
+                    critic_aux = {
+                        name: torch.cat(
+                            (
+                                start[name].unsqueeze(0),
+                                torch.stack([step[name] for step in all_aux]),
+                            ),
+                            0,
+                        ).flatten(0, 1)
+                        for name in self._aux_names
+                    }
+                    critic_context = (
+                        None
+                        if normalized_context is None
+                        else normalized_context.unsqueeze(0)
+                        .expand(self.config.horizon + 1, -1, -1)
+                        .flatten(0, 1)
+                    )
+                    critic_input = self._batched_critic_input(
+                        critic_states, critic_aux, critic_context
+                    ).view(self.config.horizon + 1, batch_size, -1)
             self.critic.update_normalizer(critic_input)
             with torch.no_grad():
                 values = self.critic(critic_input) * self._v_std + self._v_mean

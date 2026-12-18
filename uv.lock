@@ -10,7 +10,6 @@ resolution-markers = [
 members = [
     "unisupermimic",
     "unisupermimic-g1",
-    "unisupermimic-parkour",
 ]
 excludes = ["torchvision"]
 
@@ -2279,7 +2278,6 @@ tensorboard = [
 [package.dev-dependencies]
 app = [
     { name = "unisupermimic-g1", extra = ["mjwarp"] },
-    { name = "unisupermimic-parkour" },
 ]
 dev = [
     { name = "interrogate" },
@@ -2299,10 +2297,7 @@ requires-dist = [
 provides-extras = ["tensorboard"]
 
 [package.metadata.requires-dev]
-app = [
-    { name = "unisupermimic-g1", extras = ["mjwarp"], editable = "tasks" },
-    { name = "unisupermimic-parkour", editable = "visual_parkour" },
-]
+app = [{ name = "unisupermimic-g1", extras = ["mjwarp"], editable = "tasks" }]
 dev = [
     { name = "interrogate" },
     { name = "mypy" },
@@ -2338,33 +2333,6 @@ requires-dist = [
     { name = "unisupermimic", extras = ["tensorboard"], editable = "." },
 ]
 provides-extras = ["mjwarp"]
-
-[[package]]
-name = "unisupermimic-parkour"
-version = "0.1.0"
-source = { editable = "visual_parkour" }
-dependencies = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "torch" },
-    { name = "unisupermimic", extra = ["tensorboard"] },
-]
-
-[package.optional-dependencies]
-unilab = [
-    { name = "mujoco" },
-    { name = "unilab", extra = ["motrix", "mujoco"] },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "mujoco", marker = "extra == 'unilab'", specifier = "~=4.1.0" },
-    { name = "numpy" },
-    { name = "torch", specifier = ">=2.9,<2.15" },
-    { name = "unilab", extras = ["mujoco", "motrix"], marker = "extra == 'unilab'", specifier = "==1.7.0" },
-    { name = "unisupermimic", extras = ["tensorboard"], editable = "." },
-]
-provides-extras = ["unilab"]
 
 [[package]]
 name = "urllib3"

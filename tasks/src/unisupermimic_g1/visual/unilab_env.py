@@ -1,0 +1,707 @@
+"""UniLab/MJWarp environment adapter for the visual parkour task.
+
+This adapter deliberately subclasses the existing G1 manager environment and
+command lifecycle. The visual-specific additions are terrain identity, camera
+noise/sensor state, box placement, and visual MDP records; the existing G1
+reset transaction and backend factory remain the single physics path.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, cast
+
+import torch
+from unilab.base.backend_factory import create_backend, env_backend_kwargs
+from unilab.base.cpu_runtime import apply_cpu_confinement
+from unilab.base.entity import EntityCfg
+from unilab.base.reset_selection import ResetSelection
+from unilab.base.reset_selectors import resolve_reset_env_ids
+from unilab.envs.manager_based_rl_env import ManagerBasedRlEnvCfg
+from unisim.backend.base import SimBackend
+from unisim.backend.mujoco.backend import MuJoCoBackend
+
+from unisupermimic.contracts import STATE_KEY, TRANSITION_KEY
+from unisupermimic.contracts.geometry import quat_to_mat
+from unisupermimic_g1.env import SUPPORTED_BACKENDS, SuperMimicManagerBasedRlEnv
+from unisupermimic_g1.manager_terms import SuperMimicCommand, SuperMimicCommandCfg
+from unisupermimic_g1.reset_sampling import ReturnSamplerCfg
+from unisupermimic_g1.robot import COLLISION_GEOM_NAMES
+
+from .adapters.g1 import G1BodyPose, build_g1_analytic_camera
+from .codec import GenCoordCodec
+from .data.terrain_motion import BOX_POOL_SIZE, TerrainMotionCommand, TerrainMotionDataset
+from .mdp.visual import CAMERA_NOISE_DIM, VisualParkourMdp
+from .perception.analytic_depth import DepthCameraConfig
+from .perception.depth_noise import DepthNoiseConfig
+from .perception.sensing import SensorHistory
+from .terrain.probe import TerrainProbe
+from .terrain.unilab import UniLabTerrainBoxWriter, box_entity_configs, box_name, mocap_entity_xml
+
+
+def _sample_terrain_variants(allowed: torch.Tensor, count: int) -> torch.Tensor:
+    """Sample only from the active train or evaluation variant table."""
+    if allowed.ndim != 1 or allowed.numel() == 0:
+        raise ValueError("allowed terrain variants must be a non-empty vector")
+    indices = torch.randint(0, allowed.numel(), (count,), device=allowed.device)
+    return allowed[indices]
+
+
+def _validate_motion_terrain_source(motion: Any, dataset: TerrainMotionDataset) -> None:
+    """Fail closed unless reset motion and terrain reference share the same source rows."""
+    source = dataset.root_state
+    device = motion.root_p.device
+    for storage_dtype in (torch.float16, torch.float32):
+        expected = source.to(device=device, dtype=storage_dtype).float()
+        expected_rotation = quat_to_mat(expected[:, 3:7])
+        fields_match = (
+            torch.equal(motion.root_p, expected[:, :3])
+            and torch.equal(motion.root_R, expected_rotation)
+            and torch.equal(motion.q, expected[:, 7:36])
+            and torch.equal(motion.root_v, expected[:, 36:39])
+            and torch.equal(motion.root_w, expected[:, 39:42])
+            and torch.equal(motion.qd, expected[:, 42:71])
+        )
+        if fields_match:
+            return
+
+    expected = source.to(device=device, dtype=torch.float32)
+    actual = (
+        motion.root_p,
+        motion.root_R,
+        motion.q,
+        motion.root_v,
+        motion.root_w,
+        motion.qd,
+    )
+    reference = (
+        expected[:, :3],
+        quat_to_mat(expected[:, 3:7]),
+        expected[:, 7:36],
+        expected[:, 36:39],
+        expected[:, 39:42],
+        expected[:, 42:71],
+    )
+    names = (
+        "root_pos",
+        "root_rotation",
+        "joint_pos",
+        "root_lin_vel",
+        "root_ang_vel",
+        "joint_vel",
+    )
+    errors = ", ".join(
+        f"{name}={float((value - target).abs().max().item()):.6g}"
+        for name, value, target in zip(names, actual, reference, strict=True)
+    )
+    raise ValueError(
+        "terrain clips and compact motion library do not contain the same reference states "
+        f"(max absolute errors: {errors})"
+    )
+
+
+@dataclass(kw_only=True)
+class VisualParkourCommandCfg(SuperMimicCommandCfg):
+    """G1 command configuration with official clip terrain and visual sensors."""
+
+    terrain_dir: str = ""
+    return_sampler: ReturnSamplerCfg | None = field(default_factory=ReturnSamplerCfg)
+    reset_joint_limit_factor: float = 0.9
+    terrain_train_variants: tuple[int, ...] = tuple(range(8))
+    terrain_test_variants: tuple[int, ...] = (8, 9)
+    camera_body: str = "torso_link"
+    camera_noise: bool = True
+    depth_backend: str = "analytic"
+    write_geom_sizes: bool = True
+    deferred_geom_sizes: bool = False
+    use_mocap: bool = True
+
+    def build(self, env: Any) -> "VisualParkourCommand":
+        return VisualParkourCommand(self, env)
+
+
+class VisualParkourCommand(SuperMimicCommand):
+    """Existing G1 command lifecycle extended with terrain and visual aux state."""
+
+    supports_reset_selection = True
+    cfg: VisualParkourCommandCfg
+
+    def __init__(self, cfg: VisualParkourCommandCfg, env: Any):
+        super().__init__(cfg, env)
+        allowed_variants = (
+            cfg.terrain_test_variants if cfg.eval_mode else cfg.terrain_train_variants
+        )
+        self._terrain_train_variants = torch.tensor(
+            allowed_variants, dtype=torch.int64, device=self._device
+        )
+        if cfg.depth_backend != "analytic":
+            raise RuntimeError(
+                f"depth_backend={cfg.depth_backend!r} has no registered UniLab renderer adapter; "
+                "refusing to fall back to analytic depth"
+            )
+        tracking_mdp = self.mdp
+        self.terrain_dataset = TerrainMotionDataset.from_clip_directory(
+            cfg.terrain_dir,
+            train_variants=cfg.terrain_train_variants,
+            test_variants=cfg.terrain_test_variants,
+        )
+        if self.terrain_dataset.frame_count != self.motion.num_frames:
+            raise ValueError(
+                "terrain clips and motion library disagree: "
+                f"{self.terrain_dataset.frame_count} != {self.motion.num_frames} frames"
+            )
+        if self.terrain_dataset.names and tuple(self.motion.names) != self.terrain_dataset.names:
+            raise ValueError("terrain clips and compact motion library have different clip order")
+        terrain_lengths = self.terrain_dataset.clip_lengths.to(self.motion.clip_len.device)
+        if not torch.equal(self.motion.clip_len, terrain_lengths):
+            raise ValueError("terrain clips and compact motion library have different clip lengths")
+        _validate_motion_terrain_source(self.motion, self.terrain_dataset)
+        self.terrain_command = TerrainMotionCommand(
+            self.terrain_dataset, self.num_envs, device=self._device
+        )
+        self.camera_noise = torch.zeros(
+            self.num_envs, CAMERA_NOISE_DIM, dtype=torch.float32, device=self._device
+        )
+        self.sensor_aux = torch.zeros(self.num_envs, 7, dtype=torch.float32, device=self._device)
+        self.sensor_joint = torch.zeros(
+            self.num_envs, self.motion.q.shape[-1], dtype=torch.float32, device=self._device
+        )
+        self.sensor_history = SensorHistory(lag=(3, 4), noise_dim=CAMERA_NOISE_DIM)
+        self.sensor_history.begin(self.sensor_aux, self.sensor_joint)
+        body_pose = G1BodyPose(cfg.mjcf_path, self._device)
+        torso_index = body_pose.body_index(cfg.camera_body)
+        terrain_table = self.terrain_dataset.terrain_boxes.flatten(0, 1)
+        camera_cfg = replace(
+            DepthCameraConfig(sees_robot=True),
+            body_index=torso_index,
+            noise=DepthNoiseConfig(enabled=cfg.camera_noise),
+        )
+        self.depth_camera = build_g1_analytic_camera(
+            cfg.mjcf_path, terrain_table, self._device, camera_cfg
+        ).to(self._device)
+        self.terrain_probe = _build_probe_from_command(self, body_pose, terrain_table).to(
+            self._device
+        )
+        self.mdp = cast(
+            Any,
+            VisualParkourMdp(
+                GenCoordCodec(self.motion.q.shape[-1], self.default_q[0], dt=CONTROL_DT),
+                self.terrain_command.dataset.directions,
+                self.depth_camera,
+                terrain_probe=self.terrain_probe,
+                default_joint_pos=self.default_q[0],
+                tracking_mdp=tracking_mdp,
+            ),
+        )
+        self._terrain_writer = UniLabTerrainBoxWriter(
+            [env.scene[box_name(slot)] for slot in range(BOX_POOL_SIZE)],
+            write_sizes=cfg.write_geom_sizes,
+            use_mocap=cfg.use_mocap,
+            # Stage mocap writes in the same public PackedResetTransaction as
+            # robot state and geom_size so reset_data cannot overwrite them.
+            tensor_backend=None,
+        )
+
+    @property
+    def tensor_body_names(self) -> tuple[str, ...]:
+        return ("robot/pelvis",) if self.robot.body_names[0].startswith("robot/") else ("pelvis",)
+
+    def _read_state_eager(self):
+        read_plan = getattr(self._env.scene, "read_plan", None)
+        if read_plan is None or not read_plan.ready:
+            return self.motion.ref_state(self.f)
+        return super()._read_state_eager()
+
+    def _visual_aux(self) -> dict[str, torch.Tensor]:
+        return {
+            "f": self.f,
+            "terrain_id": self.terrain_command.terrain_ids,
+            "camera_noise": self.camera_noise,
+            "sensor_aux": self.sensor_aux,
+            "sensor_joint": self.sensor_joint,
+            "sensor_aux_history": self.sensor_history.aux_history,
+            "sensor_joint_history": self.sensor_history.joint_history,
+        }
+
+    def observation(self) -> torch.Tensor:
+        return self.mdp.observe(self.state(), self.a_prev, None, self._visual_aux())
+
+    def goal(self, num_frames: int) -> torch.Tensor:
+        if num_frames != 1:
+            raise ValueError("visual parkour goal is a single sensed depth+direction goal")
+        return self.mdp.goal(self.state(), self._visual_aux())
+
+    @torch.no_grad()
+    def set_evaluation_frames(self, frames: torch.Tensor) -> None:
+        """Move eval rows' scoring reference without resetting physics or terrain."""
+        if not self.eval_mode:
+            raise RuntimeError("reference progress can only be overridden in eval_mode")
+        if frames.shape != (self.num_envs,) or frames.dtype not in (torch.int32, torch.int64):
+            raise ValueError(
+                f"evaluation frames must be an integer tensor of shape ({self.num_envs},)"
+            )
+        frames = frames.to(device=self._device, dtype=torch.int64)
+        if bool((frames < 0).any()) or bool((frames >= self.motion.num_frames).any()):
+            raise ValueError("evaluation frames are outside the motion library")
+        self.f.copy_(frames)
+        self.terrain_command.frames.copy_(frames)
+        self.terrain_command.clip_ids.copy_(self.terrain_command.dataset.clip_ids(frames))
+
+    def reset(
+        self, env_ids: torch.Tensor | ResetSelection | None = None, *, publish_metrics: bool = True
+    ) -> dict[str, float]:
+        ids = resolve_reset_env_ids(
+            env_ids, num_envs=self.num_envs, device=self._device, owner="VisualParkourCommand.reset"
+        )
+        mask = (
+            ids.mask
+            if isinstance(ids, ResetSelection)
+            else torch.zeros(self.num_envs, dtype=torch.bool, device=self._device)
+        )
+        fixed_shape = isinstance(ids, ResetSelection)
+        if fixed_shape:
+            rows = torch.arange(self.num_envs, device=self._device)
+        else:
+            rows = ids
+            mask[ids] = True
+        if not self._terrain_writer._bound:
+            self._terrain_writer.bind()
+        result = super().reset(env_ids, publish_metrics=publish_metrics)
+        if rows.numel():
+            variants = _sample_terrain_variants(self._terrain_train_variants, self.num_envs)
+            if fixed_shape:
+                self.terrain_command.reset_masked(self.f, variants, mask)
+            else:
+                self.terrain_command.reset(rows, self.f[rows], variants[: rows.numel()])
+            self._terrain_writer.place(
+                self.terrain_command.boxes[rows], rows, self._env_origins[rows]
+            )
+            reset_state = self.reset_state_carrier
+            reset_aux = torch.cat((reset_state[0], _rotation_to_quat(reset_state[1])), -1)
+            self.sensor_history.reset(reset_aux, reset_state[4], mask)
+            sensor_aux, sensor_joint, episode_noise = self.sensor_history.read()
+            if not self.cfg.camera_noise:
+                episode_noise = torch.zeros_like(episode_noise)
+            self.camera_noise.copy_(torch.where(mask[:, None], episode_noise, self.camera_noise))
+            self.sensor_aux.copy_(torch.where(mask[:, None], sensor_aux, self.sensor_aux))
+            self.sensor_joint.copy_(torch.where(mask[:, None], sensor_joint, self.sensor_joint))
+        return result
+
+    def post_compute(self) -> None:
+        """Advance the real sensor once per committed physics read."""
+        super().post_compute()
+        state = self.state()
+        current_aux = torch.cat((state[0], _rotation_to_quat(state[1])), -1)
+        self.sensor_history.advance(current_aux, state[4])
+        sensor_aux, sensor_joint, episode_noise = self.sensor_history.read()
+        self.sensor_aux.copy_(sensor_aux)
+        self.sensor_joint.copy_(sensor_joint)
+        if self.cfg.camera_noise:
+            self.camera_noise.copy_(episode_noise)
+        else:
+            self.camera_noise.zero_()
+
+
+class VisualParkourManagerBasedRlEnv(SuperMimicManagerBasedRlEnv):
+    """Existing selected-reset environment with visual aux record publication."""
+
+    _visual_pre: dict[str, torch.Tensor] | None = None
+
+    def __init__(self, cfg: ManagerBasedRlEnvCfg, backend: SimBackend, num_envs: int):
+        super().__init__(cfg, backend, num_envs)
+        if self._reset_state.scene_layout is not None:
+            reset_state = self._reset_state
+
+            @contextmanager
+            def scoped_entity_reset(reset_mask: torch.Tensor):
+                rows = torch.nonzero(reset_mask, as_tuple=False).flatten()
+                reset_state.begin(rows)
+                try:
+                    yield reset_state
+                except BaseException:
+                    reset_state.abort()
+                    raise
+                else:
+                    reset_state.commit()
+
+            reset_state.scoped_device_event_tensor = scoped_entity_reset
+        writer = self.visual_command._terrain_writer
+        writer.bind()
+        if not writer.write_sizes:
+            writer.bind_sizes()
+
+    def _reset(
+        self, env_ids: torch.Tensor | ResetSelection | None = None, *, seed: int | None = None
+    ):
+        result = super()._reset(env_ids, seed=seed)
+        writer = self.visual_command._terrain_writer
+        if not writer.write_sizes and self.visual_command.cfg.deferred_geom_sizes:
+            if isinstance(env_ids, ResetSelection):
+                rows = torch.nonzero(env_ids.mask, as_tuple=False).flatten()
+            elif env_ids is None:
+                rows = self._all_env_rows
+            else:
+                rows = resolve_reset_env_ids(
+                    env_ids,
+                    num_envs=self.num_envs,
+                    device=self.device,
+                    owner="VisualParkourManagerBasedRlEnv._reset",
+                )
+            if rows.numel():
+                self._reset_state.begin(rows)
+                try:
+                    writer.place_sizes(self.visual_command.terrain_command.boxes[rows], rows)
+                except BaseException:
+                    self._reset_state.abort()
+                    raise
+                else:
+                    self._reset_state.commit()
+        return result
+
+    @property
+    def visual_command(self) -> VisualParkourCommand:
+        return cast(VisualParkourCommand, self._supermimic_command)
+
+    def apply_action(self, actions: torch.Tensor, state: Any) -> torch.Tensor:
+        command = self.visual_command
+        self._visual_pre = {
+            "terrain_id": command.terrain_command.terrain_ids.detach().clone(),
+            "camera_noise": command.camera_noise.detach().clone(),
+            "sensor_aux": command.sensor_aux.detach().clone(),
+            "sensor_joint": command.sensor_joint.detach().clone(),
+            "sensor_aux_history": command.sensor_history.aux_history.detach().clone(),
+            "sensor_joint_history": command.sensor_history.joint_history.detach().clone(),
+        }
+        return super().apply_action(actions, state)
+
+    def _current_info_into(
+        self, target: dict[str, torch.Tensor] | None, reset_mask: torch.Tensor | None = None
+    ) -> dict[str, torch.Tensor]:
+        info = super()._current_info_into(target, reset_mask)
+        command = self.visual_command
+        fresh = command._visual_aux()
+        if target is None:
+            info.update(
+                {name: value.detach().clone() for name, value in fresh.items() if name != "f"}
+            )
+            return info
+        for name, value in fresh.items():
+            if name == "f":
+                continue
+            mask = (
+                reset_mask.reshape((reset_mask.shape[0],) + (1,) * (value.ndim - 1))
+                if reset_mask is not None
+                else None
+            )
+            if mask is None:
+                target[name].copy_(value)
+            else:
+                target[name].copy_(torch.where(mask, value, target[name]))
+        return target
+
+    def _update_state_in_read_phase(self, state: Any) -> Any:
+        updated = super()._update_state_in_read_phase(state)
+        if self._visual_pre is not None:
+            transition = updated.info[TRANSITION_KEY]
+            transition.update(self._visual_pre)
+            self._visual_pre = None
+        return updated
+
+
+def make_visual_env(
+    cfg: ManagerBasedRlEnvCfg, num_envs: int = 1, backend_type: str = "mjwarp"
+) -> VisualParkourManagerBasedRlEnv:
+    """Construct the visual environment through the common public backend factory."""
+    if backend_type not in SUPPORTED_BACKENDS:
+        raise ValueError(f"unsupported backend {backend_type!r}")
+    assert cfg.scene is not None
+    robot_cfg = cfg.scene.entities["robot"]
+    if not isinstance(robot_cfg, EntityCfg):
+        raise TypeError("visual parkour robot must use EntityCfg")
+    if robot_cfg.root_body_name is None:
+        raise ValueError("visual parkour requires robot.root_body_name")
+    cfg.scene.entities.update(
+        box_entity_configs(BOX_POOL_SIZE, composed=bool(cfg.scene.entity_assets))
+    )
+    if robot_cfg.geom_names is None:
+        geom_names = (
+            tuple(f"robot/{name}" for name in COLLISION_GEOM_NAMES)
+            if cfg.scene.entity_assets
+            else COLLISION_GEOM_NAMES
+        )
+        cfg.scene.entities["robot"] = replace(robot_cfg, geom_names=geom_names)
+    cfg.validate()
+    apply_cpu_confinement(cfg.cpu_ids)
+    backend = create_backend(
+        backend_type,
+        cfg.scene,
+        num_envs,
+        cfg.sim_dt,
+        body_state_required=True,
+        base_name=robot_cfg.root_body_name,
+        **env_backend_kwargs(cfg),
+    )
+    try:
+        return VisualParkourManagerBasedRlEnv(cfg, backend, num_envs)
+    except Exception:
+        backend.cleanup_scene_assets()
+        raise
+
+
+def _configure_single_model_scene(cfg: Any, scene_xml: Path, mjcf_path: Path) -> None:
+    """Configure the preferred fixed-topology model-file scene with mocap boxes."""
+    from omegaconf import OmegaConf
+
+    OmegaConf.update(cfg, "env.scene.model_file", str(scene_xml), merge=False)
+    OmegaConf.update(cfg, "env.scene.entity_assets", [], merge=False)
+    OmegaConf.update(cfg, "env.scene.primary_entity", None, merge=False)
+    import mujoco
+
+    model = mujoco.MjModel.from_xml_path(str(mjcf_path))
+    body_names = tuple(model.body(index).name for index in range(1, model.nbody))
+    collision_geom_names = tuple(
+        model.geom(index).name
+        for index in range(model.ngeom)
+        if model.geom_contype[index] != 0 and model.geom(index).name
+    )
+    OmegaConf.update(cfg, "env.scene.entities.robot.body_names", body_names, merge=False)
+    OmegaConf.update(cfg, "env.scene.entities.robot.geom_names", collision_geom_names, merge=False)
+    for name, entity in box_entity_configs(BOX_POOL_SIZE, composed=False).items():
+        OmegaConf.update(
+            cfg,
+            f"env.scene.entities.{name}",
+            {
+                "root_body_name": entity.root_body_name,
+                "body_names": entity.body_names,
+                "geom_names": entity.geom_names,
+            },
+            merge=False,
+        )
+
+
+def _configure_composed_scene(cfg: Any, scene_xml: Path, mjcf_path: Path) -> None:
+    """Turn the G1/box pool into UniSim physical entity sources."""
+    from omegaconf import OmegaConf
+
+    entity_dir = scene_xml.parent / "visual_entities"
+    entity_dir.mkdir(parents=True, exist_ok=True)
+    floor_path = entity_dir / "floor.xml"
+    floor_path.write_text(
+        '<mujoco model="parkour_floor"><worldbody><body name="floor">'
+        '<geom name="floor" type="plane" size="100 100 0.1" friction="0.3 0.005 0.0001"/>'
+        "</body></worldbody></mujoco>",
+        encoding="utf-8",
+    )
+    assets: list[dict[str, Any]] = [
+        {
+            "name": "robot",
+            "source": {"model_file": str(mjcf_path)},
+            "root_mode": "floating",
+            "initial_state": {"position": (0.0, 0.0, 0.76), "quaternion": (1.0, 0.0, 0.0, 0.0)},
+        },
+        {
+            "name": "floor",
+            "source": {"model_file": str(floor_path)},
+            "kind": "rigid",
+            "root_mode": "fixed",
+        },
+    ]
+    for slot in range(BOX_POOL_SIZE):
+        name = box_name(slot)
+        source = entity_dir / f"{name}.xml"
+        source.write_text(mocap_entity_xml(), encoding="utf-8")
+        assets.append(
+            {
+                "name": name,
+                "source": {"model_file": str(source)},
+                "kind": "rigid",
+                "root_mode": "kinematic",
+                "initial_state": {
+                    "position": (0.0, 0.0, -1000.0),
+                    "quaternion": (1.0, 0.0, 0.0, 0.0),
+                },
+            }
+        )
+    import mujoco
+
+    robot = cfg.env.scene.entities.robot
+    model = mujoco.MjModel.from_xml_path(str(mjcf_path))
+    robot_body_names = tuple(model.body(index).name for index in range(1, model.nbody))
+    robot_prefix = [str(name) for name in robot.joint_names]
+    body_prefix = list(robot_body_names)
+    actuator_prefix = [str(name) for name in robot.actuator_names]
+    for key, value in {
+        "physical_entity": "robot",
+        "root_body_name": "robot/pelvis",
+        "joint_names": tuple(f"robot/{name}" for name in robot_prefix),
+        "actuator_names": tuple(f"robot/{name}" for name in actuator_prefix),
+        "body_names": tuple(f"robot/{name}" for name in body_prefix),
+    }.items():
+        OmegaConf.update(cfg, f"env.scene.entities.robot.{key}", value, merge=False)
+    OmegaConf.update(cfg, "env.scene.entities.ground.physical_entity", "floor", merge=False)
+    OmegaConf.update(cfg, "env.scene.entities.ground.geom_names", ("floor/floor",), merge=False)
+    for name, entity in box_entity_configs(BOX_POOL_SIZE, composed=True).items():
+        OmegaConf.update(
+            cfg,
+            f"env.scene.entities.{name}",
+            {
+                "physical_entity": name,
+                "root_body_name": entity.root_body_name,
+                "body_names": entity.body_names,
+                "geom_names": entity.geom_names,
+            },
+            merge=False,
+        )
+    OmegaConf.update(cfg, "env.scene.model_file", "", merge=False)
+    OmegaConf.update(cfg, "env.scene.default_keyframe_name", None, merge=False)
+    OmegaConf.update(cfg, "env.scene.primary_entity", "robot", merge=False)
+    OmegaConf.update(cfg, "env.events.startup_context", None, merge=False)
+    OmegaConf.update(cfg, "env.events.reset_context", None, merge=False)
+    OmegaConf.update(cfg, "env.events.joint_offsets", None, merge=False)
+    OmegaConf.update(cfg, "env.scene.entity_assets", assets, merge=False)
+
+
+def build_visual_env_from_hydra(
+    terrain_dir: str | Path,
+    motion_library: str | Path,
+    scene_xml: str | Path,
+    mjcf_path: str | Path,
+    *,
+    num_envs: int = 1,
+    backend: str = "mjwarp",
+    write_geom_sizes: bool = True,
+    scene_mode: str = "single_model",
+    camera_renderer: str | None = None,
+    camera_visual_mjcf: str | Path | None = None,
+    eval_mode: bool = False,
+) -> VisualParkourManagerBasedRlEnv:
+    """Compose the existing G1 config and construct the visual environment.
+
+    This is the concrete factory used by the generic training CLI. It keeps the
+    original YAML/EnvConfigAdapter path while replacing only the visual command,
+    scene XML and motion/terrain data paths.
+    """
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+    from unilab.base import registry
+    from unilab.base.config_adapter import EnvConfigAdapter, create_env
+    from unilab.training import ensure_registries
+
+    ensure_registries()
+    task_name = "VisualParkourG1"
+    registry.register_env_config(task_name, ManagerBasedRlEnvCfg)
+    registry.register_env(task_name, make_visual_env, sim_backend=backend)
+    config_dir = (Path.cwd() / "tasks/src/unisupermimic_g1/conf/supermimic").resolve()
+    with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
+        cfg = compose(config_name="config")
+    OmegaConf.set_struct(cfg, False)
+    OmegaConf.update(cfg, "training.sim_backend", backend, merge=False)
+    if backend == "mjwarp":
+        # Reference parkour contact capacities; the tracking defaults (128/500)
+        # overflow under multi-obstacle contacts.
+        OmegaConf.update(cfg, "env.mjwarp_nconmax", 320, merge=False)
+        OmegaConf.update(cfg, "env.mjwarp_njmax", 600, merge=False)
+    if backend != "mjwarp" or write_geom_sizes:
+        # UniSim's per-env geom_size path is an explicit host fallback and
+        # rejects CUDA-graph capture; keep formal physics correct rather than
+        # silently falling back to fixed geometry.
+        OmegaConf.update(cfg, "env.autoreset_cuda_graph", False, merge=False)
+    scene_xml_path, mjcf_path = Path(scene_xml).resolve(), Path(mjcf_path).resolve()
+    if scene_mode == "single_model":
+        _configure_single_model_scene(cfg, scene_xml_path, mjcf_path)
+        use_mocap = True
+    elif scene_mode == "composed":
+        _configure_composed_scene(cfg, scene_xml_path, mjcf_path)
+        use_mocap = False
+    else:
+        raise ValueError("scene_mode must be 'single_model' or 'composed'")
+    if camera_renderer is not None:
+        render_scene = scene_xml_path.parent / "scene_visual_camera_render.xml"
+        render_mjcf = (
+            Path(camera_visual_mjcf).resolve() if camera_visual_mjcf is not None else mjcf_path
+        )
+        render_boxes = "".join(
+            f'<body name="{box_name(slot)}" mocap="true" pos="0 0 -1000"/>'
+            for slot in range(BOX_POOL_SIZE)
+        )
+        render_scene.write_text(
+            '<mujoco model="visual_render"><include file="%s"/><worldbody>'
+            '<geom name="floor" type="plane" size="100 100 0.1" friction="0.3 0.005 0.0001"/>'
+            "%s</worldbody></mujoco>" % (str(render_mjcf), render_boxes),
+            encoding="utf-8",
+        )
+        OmegaConf.update(cfg, "env.scene.visual_model_file", str(render_scene), merge=False)
+    motion = {
+        "_target_": "unisupermimic_g1.visual.unilab_env.VisualParkourCommandCfg",
+        "motion_files": [str(Path(motion_library).resolve())],
+        "terrain_dir": str(Path(terrain_dir).resolve()),
+        "mjcf_path": str(Path(mjcf_path).resolve()),
+        "goal_frames": 1,
+        "history_length": 10,
+        "compile": False,
+        "context_dim": 33,
+        "write_geom_sizes": write_geom_sizes,
+        "use_mocap": use_mocap,
+        "eval_mode": eval_mode,
+        "reset_noise": not eval_mode,
+    }
+    OmegaConf.update(cfg, "env.commands.motion", motion, merge=False)
+    if camera_renderer is not None:
+        OmegaConf.update(
+            cfg,
+            "env.observations.camera",
+            {
+                "terms": {
+                    "image": {
+                        "func": "unilab.envs.mdp.CameraImage",
+                        "params": {
+                            "camera": "parkour_depth",
+                            "width": 87,
+                            "height": 58,
+                            "depth": True,
+                            "far": 3.0,
+                            "textures": "base_color",
+                            "renderer": camera_renderer,
+                            "renderer_options": {"backend": "splitspace"},
+                            "reset_render_max_envs": 128,
+                        },
+                    }
+                }
+            },
+            merge=False,
+        )
+    override = EnvConfigAdapter(cfg, root_dir=Path.cwd()).build_task_env_cfg_override()
+    OmegaConf.update(cfg, "training.task_name", task_name, merge=False)
+    return cast(
+        VisualParkourManagerBasedRlEnv,
+        create_env(cfg, num_envs=num_envs, env_cfg_override=override, task_name=task_name),
+    )
+
+
+def _rotation_to_quat(rotation: torch.Tensor) -> torch.Tensor:
+    from unisupermimic.contracts.geometry import mat_to_quat
+
+    return mat_to_quat(rotation)
+
+
+def _build_probe_from_command(
+    command: VisualParkourCommand, body_pose: G1BodyPose, terrain_table: torch.Tensor
+) -> TerrainProbe:
+    # The adapter's MJCF discovery is intentionally kept in ``adapters.g1``;
+    # this helper is a placeholder for the selected collision probe table.
+    from .adapters.g1 import build_g1_terrain_probe
+
+    return build_g1_terrain_probe(command.cfg.mjcf_path, terrain_table, command._device)
+
+
+# Imported late to keep the module's configuration constants close to its use.
+from unisupermimic_g1.motion import CONTROL_DT
+
+__all__ = [
+    "VisualParkourCommand",
+    "VisualParkourCommandCfg",
+    "VisualParkourManagerBasedRlEnv",
+    "make_visual_env",
+]

@@ -21,6 +21,7 @@ from tests.fakes import (
     STATE_KEY,
     ExamFakeEnv,
     FakeEnv,
+    FakeMdp,
     LinearActor,
     MarginFakeEnv,
     make_config,
@@ -1117,3 +1118,67 @@ def test_checkpoint_can_omit_replay_and_reject_a_different_recipe(tmp_path) -> N
     )
     with pytest.raises(ValueError, match="different algo.pi_batch"):
         changed.load_state_dict(state)
+
+
+class _PerStepFeatureMdp(FakeMdp):
+    reward_per_step = True
+    critic_features_per_step = True
+
+    def wm_features(self, state, action, normalized_context, aux):
+        features = super().wm_features(state, action, normalized_context, aux)
+        self._last_critic_features = self.critic_features(state, aux, normalized_context)
+        return features
+
+    @property
+    def last_critic_features(self):
+        return self._last_critic_features
+
+
+@pytest.mark.parametrize(
+    ("compile", "no_critic", "reward_enabled", "reuse_enabled"),
+    [(False, False, False, False), (True, False, True, True), (True, True, True, False)],
+)
+def test_task_can_require_compile_for_per_step_heads(
+    tmp_path,
+    compile: bool,
+    no_critic: bool,
+    reward_enabled: bool,
+    reuse_enabled: bool,
+) -> None:
+    env = FakeEnv()
+    env.mdp = _PerStepFeatureMdp()
+    env.mdp.per_step_heads_require_compile = True
+    learner = SuperMimicLearner(
+        env, make_config(compile=compile, no_critic=no_critic), tmp_path / str(compile)
+    )
+    assert learner._reward_per_step is reward_enabled
+    assert learner._reuse_critic_features is reuse_enabled
+
+
+@pytest.mark.parametrize("imag_checkpoint", [False, True])
+@pytest.mark.parametrize("compile", [False, True])
+def test_per_step_reward_and_wm_critic_reuse_match_batched_policy_update(
+    tmp_path, imag_checkpoint: bool, compile: bool
+) -> None:
+    cfg = make_config(pi_opt="adam", imag_checkpoint=imag_checkpoint, compile=compile)
+    learners = []
+    for name, mdp in (("batched", FakeMdp()), ("per_step", _PerStepFeatureMdp())):
+        env = FakeEnv()
+        env.mdp = mdp
+        torch.manual_seed(7)
+        learner = SuperMimicLearner(env, cfg, tmp_path / name, actor=LinearActor())
+        torch.manual_seed(11)
+        learner.collect(8)
+        learners.append(learner)
+
+    results = []
+    for learner in learners:
+        torch.manual_seed(17)
+        results.append(learner.policy_update())
+
+    for expected, actual in zip(results[0], results[1], strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+    _assert_same_state(learners[0], learners[1])
+    assert learners[0]._critic_step_inputs is None
+    assert learners[1]._critic_step_inputs is not None
+    assert len(learners[1]._critic_step_inputs) == cfg.horizon + 1

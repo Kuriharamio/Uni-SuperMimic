@@ -36,6 +36,10 @@ unisupermimic-train = "unisupermimic_g1.scripts.train_supermimic:cli"
 unisupermimic-eval = "unisupermimic_g1.evaluate:main"
 unisupermimic-video = "unisupermimic_g1.render:main"
 unisupermimic-boneseed = "unisupermimic_g1.data.boneseed:main"
+unisupermimic-parkour-train = "unisupermimic_g1.visual.scripts.train:main"
+unisupermimic-parkour-eval = "unisupermimic_g1.visual.scripts.evaluate:main"
+unisupermimic-parkour-data = "unisupermimic_g1.visual.data.cli:main"
+unisupermimic-parkour-physics-smoke = "unisupermimic_g1.visual.scripts.physics_smoke:main"
 
 [project.entry-points."unilab.tasks"]
 unisupermimic_g1 = "unisupermimic_g1"

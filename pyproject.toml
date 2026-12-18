@@ -50,7 +50,7 @@ dev = ["pytest", "ruff", "mypy", "pyright>=1.1.408", "interrogate"]
 # The G1 reference application in tasks/: installed editable in
 # every development environment so `unisupermimic-train` and its tests run from
 # a checkout. It is not part of the library distribution.
-app = ["unisupermimic-g1[mjwarp]", "unisupermimic-parkour"]
+app = ["unisupermimic-g1[mjwarp]"]
 
 [tool.uv]
 exclude-dependencies = ["torchvision"]
@@ -58,10 +58,9 @@ default-groups = ["dev", "app"]
 
 [tool.uv.sources]
 unisupermimic-g1 = { workspace = true }
-unisupermimic-parkour = { workspace = true }
 
 [tool.uv.workspace]
-members = ["tasks", "visual_parkour"]
+members = ["tasks"]
 
 [tool.ruff]
 line-length = 100
@@ -87,7 +86,7 @@ fail-under = 100
 exclude = ["tests", "tasks", "tools", "build", "dist"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "tasks/tests", "visual_parkour/tests"]
+testpaths = ["tests", "tasks/tests"]
 pythonpath = ["."]
 markers = [
     "slow: long-running training or production backend tests",
