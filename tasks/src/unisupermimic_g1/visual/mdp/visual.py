@@ -36,7 +36,8 @@ class VisualParkourMdp(MdpBase):
     The environment owns reset and physics writes. It publishes ``f``,
     ``terrain_id``, the episode camera noise and the lagged sensor state as aux
     tensors. RayScan depth is deliberately not part of the transition carrier:
-    imagined or offline goals fail closed instead of inventing a sensor sample.
+    imagined goals use the explicitly bound external RayCamera caster, while
+    offline goals without that caster fail closed.
     """
 
     uses_previous_action = True
@@ -63,6 +64,7 @@ class VisualParkourMdp(MdpBase):
         tracking_mdp: Any | None = None,
         action_scale: torch.Tensor | None = None,
         motion_share: float = 0.5,
+        ray_renderer: Any | None = None,
     ) -> None:
         if directions.ndim != 2 or directions.shape[-1] != DIRECTION_DIM:
             raise ValueError("directions must have shape (frames, 15)")
@@ -71,6 +73,7 @@ class VisualParkourMdp(MdpBase):
         self.codec = codec
         self.directions = directions
         self.depth = depth
+        self.ray_renderer = ray_renderer
         self.terrain_probe = terrain_probe
         self.tracking_mdp = tracking_mdp
         if tracking_mdp is not None:
@@ -175,16 +178,19 @@ class VisualParkourMdp(MdpBase):
         RayScan is the only supported depth source. Its raw unit-ray distances
         are converted for the complete batch before the contiguous vision suffix
         is selected, preserving the sensor-noise RNG contract. No imagined goal
-        is allowed to synthesize or silently replace a missing RayScan sample.
+        is allowed to synthesize or silently replace a missing RayScan sample;
+        only the explicit external RayCamera renderer may provide imagination rays.
         """
         batch = aux["f"].shape[0]
         vision_start = int(round(batch * self.motion_share))
         ray_distance = aux.get("ray_distance")
         if ray_distance is None:
-            raise RuntimeError(
-                "VisualParkourMdp.goal requires a real-physics RayScan sample; "
-                "imagined and offline depth goals are unsupported"
-            )
+            if self.ray_renderer is None:
+                raise RuntimeError(
+                    "VisualParkourMdp.goal requires a real-physics RayScan sample; "
+                    "imagined depth has no configured external RayCamera renderer"
+                )
+            ray_distance = self.ray_renderer(state, aux["terrain_id"])
         depth = self.depth.process(ray_distance, aux["camera_noise"])
         vision_depth = depth[vision_start:]
         depth = vision_depth.new_zeros(batch, int(getattr(self.depth, "num_pixels")))
@@ -373,6 +379,8 @@ class VisualParkourMdp(MdpBase):
         new.depth = copy.deepcopy(self.depth)
         if hasattr(new.depth, "to"):
             new.depth = new.depth.to(device)
+        if self.ray_renderer is not None and hasattr(self.ray_renderer, "to"):
+            new.ray_renderer = self.ray_renderer.to(device)
         if self.terrain_probe is not None:
             new.terrain_probe = copy.deepcopy(self.terrain_probe)
             if hasattr(self.terrain_probe.body_pose, "to"):

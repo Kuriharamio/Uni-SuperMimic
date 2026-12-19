@@ -25,7 +25,7 @@ from unisim.backend.base import SimBackend
 from unisim.backend.mujoco.backend import MuJoCoBackend
 
 from unisupermimic.contracts import STATE_KEY, TRANSITION_KEY
-from unisupermimic.contracts.geometry import quat_to_mat
+from unisupermimic.contracts.geometry import mat_to_quat, quat_to_mat
 from unisupermimic_g1.env import SUPPORTED_BACKENDS, SuperMimicManagerBasedRlEnv
 from unisupermimic_g1.manager_terms import SuperMimicCommand, SuperMimicCommandCfg
 from unisupermimic_g1.reset_sampling import ReturnSamplerCfg
@@ -178,6 +178,7 @@ class VisualParkourCommand(SuperMimicCommand):
             torch.tensor(ray_pattern.forward, dtype=torch.float32, device=self._device),
             RayCameraDepthConfig(noise=DepthNoiseConfig(enabled=cfg.camera_noise)),
         ).to(self._device)
+        self.ray_renderer = RayCameraExternalRenderer(self, body_pose)
         self.terrain_probe = _build_probe_from_command(self, body_pose, terrain_table).to(
             self._device
         )
@@ -188,6 +189,7 @@ class VisualParkourCommand(SuperMimicCommand):
                 self.terrain_command.dataset.directions,
                 self.depth_camera,
                 terrain_probe=self.terrain_probe,
+                ray_renderer=self.ray_renderer,
                 default_joint_pos=self.default_q[0],
                 tracking_mdp=tracking_mdp,
             ),
@@ -573,6 +575,140 @@ _RAY_PATTERN: Any | None = None
 _RAY_TERMS: dict[int, Any] = {}
 
 
+class RayCameraExternalRenderer:
+    """Trace predicted G1 and parkour poses through the bound RayScan caster."""
+
+    def __init__(self, command: Any, body_pose: G1BodyPose) -> None:
+        self.command = command
+        self.body_pose = body_pose
+        self.terrain_boxes = command.terrain_command.dataset.terrain_boxes
+        self.term: Any | None = None
+        self._geometry: Any | None = None
+        self._physics_sizes: torch.Tensor | None = None
+        self._box_geom_indices: tuple[int, ...] = ()
+
+    def bind(self, term: Any) -> None:
+        """Attach the already-bound real-physics RayScan term and its caster."""
+        if self.term is term and self._geometry is not None:
+            return
+        self.term = term
+        state = term._env.backend.get_ray_geometry_state()
+        device = term._device
+        self._geometry = {
+            "sizes": torch.as_tensor(state.geom_sizes, dtype=torch.float32, device=device).clone(),
+            "local_pos": torch.as_tensor(
+                state.geom_local_pos, dtype=torch.float32, device=device
+            ).clone(),
+            "local_quat": torch.as_tensor(
+                state.geom_local_quat, dtype=torch.float32, device=device
+            ).clone(),
+            "enabled": torch.as_tensor(state.geom_enabled, device=device).clone(),
+            "mesh_ids": torch.as_tensor(
+                state.geom_mesh_ids, dtype=torch.int32, device=device
+            ).clone(),
+            "names": tuple(state.geom_names),
+        }
+        self._physics_sizes = self._geometry["sizes"].clone()
+        scene_index = {name: index for index, name in enumerate(self._geometry["names"])}
+        indices: list[int] = []
+        for slot in range(self.terrain_boxes.shape[-2]):
+            logical = box_name(slot)
+            candidates = (logical, f"{logical}/box")
+            target = next((scene_index[name] for name in candidates if name in scene_index), None)
+            if target is None:
+                raise KeyError(f"RayScan geometry has no parkour geom {logical!r}")
+            indices.append(target)
+        self._box_geom_indices = tuple(indices)
+
+    def to(self, device: str | torch.device) -> "RayCameraExternalRenderer":
+        """Keep the renderer on the caster's device; cross-device tracing is unsupported."""
+        if torch.device(device) != self.body_pose.kinematics.device:
+            raise RuntimeError(
+                "external RayCamera renderer cannot move away from its caster device"
+            )
+        return self
+
+    @torch.no_grad()
+    def __call__(self, state: Any, terrain_ids: torch.Tensor) -> torch.Tensor:
+        """Trace predicted state poses without writing them into real physics."""
+        term = self.term
+        if term is None or not term._bound or term._caster is None:
+            raise RuntimeError("external RayCamera renderer requires a bound real RayScan term")
+        if term._pose_pos is None or term._pose_quat is None or not term._pose_body_names:
+            raise RuntimeError("RayScan has no bound full-scene pose layout")
+        batch = state[0].shape[0]
+        capacity = int(term._env.num_envs)
+        if batch > capacity:
+            raise ValueError(f"external RayCamera batch {batch} exceeds caster capacity {capacity}")
+        if terrain_ids.shape != (batch,):
+            raise ValueError(f"terrain_ids must have shape ({batch},), got {terrain_ids.shape}")
+        table_width = self.terrain_boxes.shape[1]
+        clip_ids = torch.div(terrain_ids, table_width, rounding_mode="floor")
+        variants = terrain_ids.remainder(table_width)
+        boxes = self.terrain_boxes[clip_ids, variants]
+        if boxes.shape != (batch, self.terrain_boxes.shape[-2], 10):
+            raise ValueError("terrain table does not match the RayCamera box pool")
+
+        # Preserve static floor and unused body rows from the latest physics pose;
+        # overwrite only the predicted robot and the current parkour box pool.
+        pos_w = term._pose_pos.detach().clone()
+        quat_w = term._pose_quat.detach().clone()
+        scene_names = tuple(term._pose_body_names)
+        aux_state = torch.cat((state[0], mat_to_quat(state[1])), dim=-1)
+        robot_pos, robot_quat = self.body_pose(aux_state, state[4])
+        scene_index = {name: index for index, name in enumerate(scene_names)}
+        for body_index, body_name in enumerate(self.body_pose.body_names):
+            candidates = (body_name, f"robot/{body_name}")
+            target = next((scene_index[name] for name in candidates if name in scene_index), None)
+            if target is None:
+                raise KeyError(f"RayScan scene has no predicted robot body {body_name!r}")
+            pos_w[:batch, target] = robot_pos[..., body_index, :]
+            quat_w[:batch, target] = robot_quat[..., body_index, :]
+
+        origins = self.command._env_origins[:batch]
+        geometry = self._geometry
+        assert geometry is not None
+        for slot, geom_index in enumerate(self._box_geom_indices):
+            logical = box_name(slot)
+            candidates = (logical, f"{logical}/box")
+            target = next((scene_index[name] for name in candidates if name in scene_index), None)
+            if target is None:
+                raise KeyError(f"RayScan scene has no parkour body {logical!r}")
+            pos_w[:batch, target] = boxes[:, slot, :3] + origins
+            quat_w[:batch, target] = boxes[:, slot, 3:7]
+            geometry["sizes"][:batch, geom_index] = 0.5 * boxes[:, slot, 7:10]
+
+        from unisim.perception import RayGeometryTensorView
+        from unisim.perception.descriptors import PoseTensorView
+
+        term._caster.update_geometry_tensor(
+            RayGeometryTensorView(
+                geom_sizes=geometry["sizes"],
+                geom_local_pos=geometry["local_pos"],
+                geom_local_quat=geometry["local_quat"],
+                geom_enabled=geometry["enabled"],
+                geom_mesh_ids=geometry["mesh_ids"],
+            )
+        )
+        pose = PoseTensorView(scene_names, pos_w, quat_w)
+        term._caster.update_pose_tensor(pose)
+        term._refresh_attachment_rays(pose)
+        rows = torch.arange(batch, dtype=torch.int64, device=pos_w.device)
+        result = term._caster.trace_tensor(
+            term._ray_origins[:batch],
+            term._ray_directions[:batch],
+            term.ray_pattern.max_distance,
+            env_ids=rows,
+            outputs=term._outputs,
+            min_distance=term.ray_pattern.min_distance,
+            ray_filter=term._ray_filter,
+        )
+        distance = result.distance.clone()
+        assert self._physics_sizes is not None
+        geometry["sizes"].copy_(self._physics_sizes)
+        return distance
+
+
 def visual_ray_scan(env: Any) -> torch.Tensor:
     """Run the real-physics RayScan and publish raw unit-ray distance."""
     from unilab.envs.mdp import RayScan
@@ -596,6 +732,8 @@ def visual_ray_scan(env: Any) -> torch.Tensor:
     command = getattr(env, "visual_command", None)
     if command is not None:
         command.ray_distance = value
+        if command.ray_renderer is not None:
+            command.ray_renderer.bind(term)
     return value
 
 

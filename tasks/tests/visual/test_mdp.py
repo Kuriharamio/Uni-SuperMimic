@@ -22,6 +22,15 @@ class SelectedDepth(DummyDepth):
         return raw_distance
 
 
+class ExternalRayRenderer:
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self, state, terrain_ids):
+        self.calls += 1
+        return torch.ones(state[0].shape[0], 58 * 87, device=terrain_ids.device)
+
+
 class CountingProbe:
     def __init__(self):
         self.calls = 0
@@ -106,6 +115,7 @@ def _mdp(
     action_scale=None,
     depth=None,
     terrain_probe=None,
+    ray_renderer=None,
 ):
     return VisualParkourMdp(
         GenCoordCodec(29, torch.zeros(29)),
@@ -115,6 +125,7 @@ def _mdp(
         default_joint_pos=default_joint_pos,
         tracking_mdp=DummyTrackingMdp() if tracking else None,
         action_scale=torch.ones(29) if action_scale is None else action_scale,
+        ray_renderer=ray_renderer,
     )
 
 
@@ -136,12 +147,22 @@ def test_visual_mdp_delegates_proprio_noise_to_tracking_mdp():
     assert torch.equal(mdp.add_noise(torch.zeros(2, 93)), torch.ones(2, 93))
 
 
-def test_goal_rejects_missing_real_ray_scan():
+def test_goal_rejects_missing_real_ray_scan_without_external_renderer():
     mdp = _mdp(tracking=False)
     aux = _aux(1)
     del aux["ray_distance"]
-    with pytest.raises(RuntimeError, match="real-physics RayScan"):
+    with pytest.raises(RuntimeError, match="external RayCamera renderer"):
         mdp.goal(_state(1), aux)
+
+
+def test_goal_uses_explicit_external_ray_renderer_for_imagination():
+    renderer = ExternalRayRenderer()
+    mdp = _mdp(tracking=False, ray_renderer=renderer)
+    aux = _aux(1)
+    del aux["ray_distance"]
+    goal = mdp.goal(_state(1), aux)
+    assert goal.shape == (1, 5731)
+    assert renderer.calls == 1
 
 
 def test_goal_routes_only_contiguous_vision_slots():
