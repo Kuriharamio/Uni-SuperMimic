@@ -35,6 +35,7 @@ def train_visual(
     wm_batches: int | None = None,
     pi_batch: int | None = None,
     horizon: int | None = None,
+    console_log: bool = True,
 ) -> dict[str, float | int | bool]:
     """Train a visual policy on a constructed SuperMimic environment."""
     settings = settings or VisualParkourConfig()
@@ -97,7 +98,7 @@ def train_visual(
         backend="mjwarp",
         num_envs=env.num_envs,
         log_dir=checkpoint_dir,
-        console=False,
+        console=console_log,
         tensorboard=True,
     )
     return learner.train(run=RunConfig(iterations=iterations), sink=sink)
@@ -125,6 +126,20 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--wm-batches", type=int, default=None)
     parser.add_argument("--pi-batch", type=int, default=None)
     parser.add_argument("--horizon", type=int, default=None)
+    log_group = parser.add_mutually_exclusive_group()
+    log_group.add_argument(
+        "--console-log",
+        dest="console_log",
+        action="store_true",
+        default=True,
+        help="print per-iteration metrics to the terminal (default)",
+    )
+    log_group.add_argument(
+        "--no-console-log",
+        dest="console_log",
+        action="store_false",
+        help="write CSV/TensorBoard without terminal metrics",
+    )
     args = parser.parse_args(argv)
     if args.env_factory is None:
         if args.dataset is None or args.data_root is None or args.asset_root is None:
@@ -150,6 +165,7 @@ def main(argv: list[str] | None = None) -> None:
         wm_batches=args.wm_batches,
         pi_batch=args.pi_batch,
         horizon=args.horizon,
+        console_log=args.console_log,
     )
     print(summary)
 
