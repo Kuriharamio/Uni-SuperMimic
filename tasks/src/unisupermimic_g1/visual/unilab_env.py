@@ -8,7 +8,8 @@ reset transaction and backend factory remain the single physics path.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+import math
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
@@ -30,12 +31,12 @@ from unisupermimic_g1.manager_terms import SuperMimicCommand, SuperMimicCommandC
 from unisupermimic_g1.reset_sampling import ReturnSamplerCfg
 from unisupermimic_g1.robot import COLLISION_GEOM_NAMES
 
-from .adapters.g1 import G1BodyPose, build_g1_analytic_camera
+from .adapters.g1 import G1BodyPose
 from .codec import GenCoordCodec
 from .data.terrain_motion import BOX_POOL_SIZE, TerrainMotionCommand, TerrainMotionDataset
 from .mdp.visual import CAMERA_NOISE_DIM, VisualParkourMdp
-from .perception.analytic_depth import DepthCameraConfig
 from .perception.depth_noise import DepthNoiseConfig
+from .perception.ray_camera import RayCameraDepth, RayCameraDepthConfig
 from .perception.sensing import SensorHistory
 from .terrain.probe import TerrainProbe
 from .terrain.unilab import UniLabTerrainBoxWriter, box_entity_configs, box_name, mocap_entity_xml
@@ -113,7 +114,6 @@ class VisualParkourCommandCfg(SuperMimicCommandCfg):
     terrain_test_variants: tuple[int, ...] = (8, 9)
     camera_body: str = "torso_link"
     camera_noise: bool = True
-    depth_backend: str = "analytic"
     write_geom_sizes: bool = True
     deferred_geom_sizes: bool = False
     use_mocap: bool = True
@@ -136,11 +136,6 @@ class VisualParkourCommand(SuperMimicCommand):
         self._terrain_train_variants = torch.tensor(
             allowed_variants, dtype=torch.int64, device=self._device
         )
-        if cfg.depth_backend != "analytic":
-            raise RuntimeError(
-                f"depth_backend={cfg.depth_backend!r} has no registered UniLab renderer adapter; "
-                "refusing to fall back to analytic depth"
-            )
         tracking_mdp = self.mdp
         self.terrain_dataset = TerrainMotionDataset.from_clip_directory(
             cfg.terrain_dir,
@@ -170,16 +165,18 @@ class VisualParkourCommand(SuperMimicCommand):
         )
         self.sensor_history = SensorHistory(lag=(3, 4), noise_dim=CAMERA_NOISE_DIM)
         self.sensor_history.begin(self.sensor_aux, self.sensor_joint)
+        if _RAY_PATTERN is None:
+            raise RuntimeError(
+                "RayCamera pattern is not configured; construct this environment through "
+                "build_visual_env_from_hydra"
+            )
         body_pose = G1BodyPose(cfg.mjcf_path, self._device)
-        torso_index = body_pose.body_index(cfg.camera_body)
         terrain_table = self.terrain_dataset.terrain_boxes.flatten(0, 1)
-        camera_cfg = replace(
-            DepthCameraConfig(sees_robot=True),
-            body_index=torso_index,
-            noise=DepthNoiseConfig(enabled=cfg.camera_noise),
-        )
-        self.depth_camera = build_g1_analytic_camera(
-            cfg.mjcf_path, terrain_table, self._device, camera_cfg
+        ray_pattern = _RAY_PATTERN.pattern
+        self.depth_camera = RayCameraDepth(
+            ray_pattern.directions(self._device),
+            torch.tensor(ray_pattern.forward, dtype=torch.float32, device=self._device),
+            RayCameraDepthConfig(noise=DepthNoiseConfig(enabled=cfg.camera_noise)),
         ).to(self._device)
         self.terrain_probe = _build_probe_from_command(self, body_pose, terrain_table).to(
             self._device
@@ -195,6 +192,7 @@ class VisualParkourCommand(SuperMimicCommand):
                 tracking_mdp=tracking_mdp,
             ),
         )
+        self.ray_distance: torch.Tensor | None = None
         self._terrain_writer = UniLabTerrainBoxWriter(
             [env.scene[box_name(slot)] for slot in range(BOX_POOL_SIZE)],
             write_sizes=cfg.write_geom_sizes,
@@ -215,7 +213,7 @@ class VisualParkourCommand(SuperMimicCommand):
         return super()._read_state_eager()
 
     def _visual_aux(self) -> dict[str, torch.Tensor]:
-        return {
+        aux = {
             "f": self.f,
             "terrain_id": self.terrain_command.terrain_ids,
             "camera_noise": self.camera_noise,
@@ -224,6 +222,7 @@ class VisualParkourCommand(SuperMimicCommand):
             "sensor_aux_history": self.sensor_history.aux_history,
             "sensor_joint_history": self.sensor_history.joint_history,
         }
+        return aux
 
     def observation(self) -> torch.Tensor:
         return self.mdp.observe(self.state(), self.a_prev, None, self._visual_aux())
@@ -231,7 +230,10 @@ class VisualParkourCommand(SuperMimicCommand):
     def goal(self, num_frames: int) -> torch.Tensor:
         if num_frames != 1:
             raise ValueError("visual parkour goal is a single sensed depth+direction goal")
-        return self.mdp.goal(self.state(), self._visual_aux())
+        aux = self._visual_aux()
+        if self.ray_distance is not None:
+            aux["ray_distance"] = self.ray_distance
+        return self.mdp.goal(self.state(), aux)
 
     @torch.no_grad()
     def set_evaluation_frames(self, frames: torch.Tensor) -> None:
@@ -269,6 +271,7 @@ class VisualParkourCommand(SuperMimicCommand):
         if not self._terrain_writer._bound:
             self._terrain_writer.bind()
         result = super().reset(env_ids, publish_metrics=publish_metrics)
+        self.ray_distance = None
         if rows.numel():
             variants = _sample_terrain_variants(self._terrain_train_variants, self.num_envs)
             if fixed_shape:
@@ -290,8 +293,9 @@ class VisualParkourCommand(SuperMimicCommand):
         return result
 
     def post_compute(self) -> None:
-        """Advance the real sensor once per committed physics read."""
+        """Advance lagged proprioception after one committed physics read."""
         super().post_compute()
+        self.ray_distance = None
         state = self.state()
         current_aux = torch.cat((state[0], _rotation_to_quat(state[1])), -1)
         self.sensor_history.advance(current_aux, state[4])
@@ -315,7 +319,7 @@ class VisualParkourManagerBasedRlEnv(SuperMimicManagerBasedRlEnv):
             reset_state = self._reset_state
 
             @contextmanager
-            def scoped_entity_reset(reset_mask: torch.Tensor):
+            def scoped_entity_reset(reset_mask: torch.Tensor, *, measure: Any | None = None):
                 rows = torch.nonzero(reset_mask, as_tuple=False).flatten()
                 reset_state.begin(rows)
                 try:
@@ -324,7 +328,9 @@ class VisualParkourManagerBasedRlEnv(SuperMimicManagerBasedRlEnv):
                     reset_state.abort()
                     raise
                 else:
-                    reset_state.commit()
+                    timer = nullcontext() if measure is None else measure("dr_reset_set_state_ms")
+                    with timer:
+                        reset_state.commit()
 
             reset_state.scoped_device_event_tensor = scoped_entity_reset
         writer = self.visual_command._terrain_writer
@@ -563,6 +569,39 @@ def _configure_composed_scene(cfg: Any, scene_xml: Path, mjcf_path: Path) -> Non
     OmegaConf.update(cfg, "env.scene.entity_assets", assets, merge=False)
 
 
+_RAY_PATTERN: Any | None = None
+_RAY_TERMS: dict[int, Any] = {}
+
+
+def visual_ray_scan(env: Any) -> torch.Tensor:
+    """Run the real-physics RayScan and publish raw unit-ray distance."""
+    from unilab.envs.mdp import RayScan
+    from unilab.managers.manager_base import ManagerTermBaseCfg
+
+    if _RAY_PATTERN is None:
+        raise RuntimeError("RayCamera pattern is not configured")
+    key = id(env)
+    term = _RAY_TERMS.get(key)
+    if term is None:
+        term = RayScan(ManagerTermBaseCfg(func=RayScan, params={"ray_pattern": _RAY_PATTERN}), env)
+        _RAY_TERMS[key] = term
+    read_plan = getattr(env.scene, "read_plan", None)
+    if read_plan is None or not read_plan.ready:
+        return torch.zeros(
+            (env.num_envs, _RAY_PATTERN.pattern.ray_count), dtype=torch.float32, device=env.device
+        )
+    if not term._bound:
+        term.bind_read_phase()
+    value = term(env)
+    command = getattr(env, "visual_command", None)
+    if command is not None:
+        command.ray_distance = value
+    return value
+
+
+setattr(visual_ray_scan, "reads_full_scene_pose", True)
+
+
 def build_visual_env_from_hydra(
     terrain_dir: str | Path,
     motion_library: str | Path,
@@ -573,8 +612,7 @@ def build_visual_env_from_hydra(
     backend: str = "mjwarp",
     write_geom_sizes: bool = True,
     scene_mode: str = "single_model",
-    camera_renderer: str | None = None,
-    camera_visual_mjcf: str | Path | None = None,
+    ray_camera: bool = True,
     eval_mode: bool = False,
 ) -> VisualParkourManagerBasedRlEnv:
     """Compose the existing G1 config and construct the visual environment.
@@ -617,22 +655,60 @@ def build_visual_env_from_hydra(
         use_mocap = False
     else:
         raise ValueError("scene_mode must be 'single_model' or 'composed'")
-    if camera_renderer is not None:
-        render_scene = scene_xml_path.parent / "scene_visual_camera_render.xml"
-        render_mjcf = (
-            Path(camera_visual_mjcf).resolve() if camera_visual_mjcf is not None else mjcf_path
+    if not ray_camera:
+        raise ValueError("RayCamera is the only supported visual depth source")
+    if ray_camera:
+        import mujoco
+        from unilab.envs.mdp import RayCameraPatternCfg, RayPatternCfg
+
+        if scene_mode == "single_model":
+            tracked_model = mujoco.MjModel.from_xml_path(str(mjcf_path))
+            tracked_bodies = tuple(
+                tracked_model.body(index).name
+                for index in range(1, tracked_model.nbody)
+                if tracked_model.body(index).name
+            )
+            OmegaConf.update(cfg, "env.scene.tracked_body_names", tracked_bodies, merge=False)
+        global _RAY_PATTERN
+        _RAY_PATTERN = RayPatternCfg(
+            entity_name="robot",
+            pattern=RayCameraPatternCfg(
+                width=87,
+                height=58,
+                fx=47.464,
+                fy=53.465,
+                cx=43.5,
+                cy=28.0,
+                forward=(math.cos(math.radians(27.0)), 0.0, -math.sin(math.radians(27.0))),
+                up=(math.sin(math.radians(27.0)), 0.0, math.cos(math.radians(27.0))),
+            ),
+            max_distance=3.0,
+            min_distance=0.3,
+            attachment_body_name="torso_link",
+            alignment="body",
+            caster="uniray",
+            sensor_offset=(0.01, 0.01, 0.44),
+            sync_geometry=True,
         )
-        render_boxes = "".join(
-            f'<body name="{box_name(slot)}" mocap="true" pos="0 0 -1000"/>'
-            for slot in range(BOX_POOL_SIZE)
+        setattr(visual_ray_scan, "ray_pattern", _RAY_PATTERN)
+        ray_group = {
+            "terms": {
+                "depth": {
+                    "func": "unisupermimic_g1.visual.unilab_env.visual_ray_scan",
+                    "params": {},
+                }
+            },
+            "concatenate_terms": True,
+        }
+        existing_observations = {
+            key: cfg.env.observations[key] for key in cfg.env.observations.keys()
+        }
+        OmegaConf.update(
+            cfg,
+            "env.observations",
+            {"ray_camera": ray_group, **existing_observations},
+            merge=False,
         )
-        render_scene.write_text(
-            '<mujoco model="visual_render"><include file="%s"/><worldbody>'
-            '<geom name="floor" type="plane" size="100 100 0.1" friction="0.3 0.005 0.0001"/>'
-            "%s</worldbody></mujoco>" % (str(render_mjcf), render_boxes),
-            encoding="utf-8",
-        )
-        OmegaConf.update(cfg, "env.scene.visual_model_file", str(render_scene), merge=False)
     motion = {
         "_target_": "unisupermimic_g1.visual.unilab_env.VisualParkourCommandCfg",
         "motion_files": [str(Path(motion_library).resolve())],
@@ -648,30 +724,6 @@ def build_visual_env_from_hydra(
         "reset_noise": not eval_mode,
     }
     OmegaConf.update(cfg, "env.commands.motion", motion, merge=False)
-    if camera_renderer is not None:
-        OmegaConf.update(
-            cfg,
-            "env.observations.camera",
-            {
-                "terms": {
-                    "image": {
-                        "func": "unilab.envs.mdp.CameraImage",
-                        "params": {
-                            "camera": "parkour_depth",
-                            "width": 87,
-                            "height": 58,
-                            "depth": True,
-                            "far": 3.0,
-                            "textures": "base_color",
-                            "renderer": camera_renderer,
-                            "renderer_options": {"backend": "splitspace"},
-                            "reset_render_max_envs": 128,
-                        },
-                    }
-                }
-            },
-            merge=False,
-        )
     override = EnvConfigAdapter(cfg, root_dir=Path.cwd()).build_task_env_cfg_override()
     OmegaConf.update(cfg, "training.task_name", task_name, merge=False)
     return cast(

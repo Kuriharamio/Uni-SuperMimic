@@ -68,81 +68,6 @@ def mocap_box_xml(count: int = 16) -> str:
     return "\n".join(parts)
 
 
-def materialize_camera_scene(
-    scene_source: str | Path,
-    robot_source: str | Path,
-    scene_target: str | Path,
-    robot_target: str | Path,
-    *,
-    camera_name: str = "parkour_depth",
-    body_name: str = "torso_link",
-    camera_pos: tuple[float, float, float] = (0.01, 0.01, 0.44),
-    camera_euler_deg: tuple[float, float, float] = (0.0, 27.0, 0.0),
-    hide_camera_body_geoms: bool = False,
-    hidden_body_geoms: tuple[str, ...] = (),
-    hide_all_body_geoms: bool = False,
-    overwrite: bool = False,
-) -> tuple[Path, Path]:
-    """Create a scene/robot XML pair with a fixed mounted camera."""
-    scene_source, robot_source = Path(scene_source), Path(robot_source)
-    scene_target, robot_target = Path(scene_target), Path(robot_target)
-    if (scene_target.exists() or robot_target.exists()) and not overwrite:
-        raise FileExistsError("refusing to overwrite camera scene assets")
-    robot_xml = robot_source.read_text(encoding="utf-8")
-    marker = f'<body name="{body_name}"'
-    start = robot_xml.find(marker)
-    if start < 0:
-        raise ValueError(f"body {body_name!r} not found in {robot_source}")
-    open_end = robot_xml.find(">", start)
-    if open_end < 0:
-        raise ValueError(f"malformed body tag {body_name!r} in {robot_source}")
-    import math
-
-    pos = " ".join(str(value) for value in camera_pos)
-    euler = " ".join(str(math.radians(value)) for value in camera_euler_deg)
-    camera = f'<camera name="{camera_name}" pos="{pos}" euler="{euler}"/>'
-    robot_xml = robot_xml[: open_end + 1] + camera + robot_xml[open_end + 1 :]
-    hidden_bodies = set(hidden_body_geoms)
-    if hide_camera_body_geoms:
-        hidden_bodies.add(body_name)
-    if hidden_bodies or hide_all_body_geoms:
-        import xml.etree.ElementTree as ET
-
-        root = ET.fromstring(robot_xml)
-        if hide_all_body_geoms:
-            hidden_bodies.update(
-                body.attrib["name"] for body in root.findall(".//body") if "name" in body.attrib
-            )
-        for hidden_name in hidden_bodies:
-            hidden = root.find(f".//body[@name='{hidden_name}']")
-            if hidden is None:
-                raise ValueError(f"body {hidden_name!r} disappeared while materializing camera")
-            for geom in tuple(hidden.findall("geom")):
-                hidden.remove(geom)
-        mount_body = root.find(f".//body[@name='{body_name}']")
-        assert mount_body is not None
-        ET.SubElement(
-            mount_body,
-            "geom",
-            {
-                "name": f"{camera_name}_mount_placeholder",
-                "type": "sphere",
-                "size": "0.000001",
-                "rgba": "0 0 0 1",
-                "contype": "0",
-                "conaffinity": "0",
-            },
-        )
-        robot_xml = ET.tostring(root, encoding="unicode")
-    scene_xml = scene_source.read_text(encoding="utf-8")
-    scene_xml = scene_xml.replace(robot_source.name, robot_target.name)
-    robot_target.parent.mkdir(parents=True, exist_ok=True)
-    scene_target.parent.mkdir(parents=True, exist_ok=True)
-    robot_target.write_text(robot_xml, encoding="utf-8")
-    scene_target.write_text(scene_xml, encoding="utf-8")
-    return scene_target, robot_target
-
-
 def materialize_scene_xml(
     source: str | Path, target: str | Path, count: int = 16, *, overwrite: bool = False
 ) -> Path:
@@ -268,7 +193,6 @@ __all__ = [
     "UniLabTerrainBoxWriter",
     "box_entity_configs",
     "box_name",
-    "materialize_camera_scene",
     "materialize_scene_xml",
     "mocap_box_xml",
     "mocap_entity_xml",

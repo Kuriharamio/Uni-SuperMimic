@@ -20,7 +20,7 @@ _HOLE_LATTICE = (4, 5)
 
 @dataclass(frozen=True)
 class DepthNoiseConfig:
-    """Noise magnitudes and probabilities used by the analytic camera."""
+    """Noise magnitudes and probabilities used by the RayCamera sensor."""
 
     enabled: bool = False
     pixel_std: float = 0.03

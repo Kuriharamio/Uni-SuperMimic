@@ -14,7 +14,6 @@ from .unilab import (
     UniLabTerrainBoxWriter,
     box_entity_configs,
     box_name,
-    materialize_camera_scene,
     materialize_scene_xml,
     mocap_box_xml,
     mocap_entity_xml,

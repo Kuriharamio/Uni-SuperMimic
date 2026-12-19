@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from unisupermimic_g1.visual.codec import GenCoordCodec
@@ -8,19 +9,17 @@ from unisupermimic_g1.visual.mdp import VisualParkourMdp
 
 class DummyDepth:
     num_pixels = 58 * 87
+    config = SimpleNamespace(height=58, width=87)
 
-    def __call__(self, aux, joints, terrain, noise):
-        return torch.zeros(aux.shape[0], self.num_pixels, device=aux.device)
+    def process(self, raw_distance, noise):
+        del noise
+        return torch.zeros_like(raw_distance)
 
 
 class SelectedDepth(DummyDepth):
-    def __init__(self):
-        self.calls = []
-
-    def render_suffix(self, aux, joints, terrain, noise, start):
-        self.calls.append((aux.shape[0], start))
-        rows = torch.arange(start, aux.shape[0], dtype=aux.dtype, device=aux.device)
-        return rows[:, None].expand(-1, self.num_pixels)
+    def process(self, raw_distance, noise):
+        del noise
+        return raw_distance
 
 
 class CountingProbe:
@@ -97,6 +96,7 @@ def _aux(batch=2, frame=0):
         "sensor_joint": torch.zeros(batch, 29),
         "sensor_aux_history": torch.zeros(batch, 5, 7),
         "sensor_joint_history": torch.zeros(batch, 5, 29),
+        "ray_distance": torch.zeros(batch, 58 * 87),
     }
 
 
@@ -123,6 +123,7 @@ def test_visual_mdp_contract_and_imagined_aux():
     assert mdp.obs_dim == 93
     assert mdp.context_dim == 33
     assert mdp.goal_dim == 5731
+    assert "ray_distance" not in mdp.aux_schema
     state = _state()
     aux = _aux()
     assert mdp.goal(state, aux).shape == (2, 5731)
@@ -135,19 +136,24 @@ def test_visual_mdp_delegates_proprio_noise_to_tracking_mdp():
     assert torch.equal(mdp.add_noise(torch.zeros(2, 93)), torch.ones(2, 93))
 
 
-def test_goal_renders_only_contiguous_vision_slots():
+def test_goal_rejects_missing_real_ray_scan():
+    mdp = _mdp(tracking=False)
+    aux = _aux(1)
+    del aux["ray_distance"]
+    with pytest.raises(RuntimeError, match="real-physics RayScan"):
+        mdp.goal(_state(1), aux)
+
+
+def test_goal_routes_only_contiguous_vision_slots():
     depth = SelectedDepth()
     mdp = _mdp(tracking=False, depth=depth)
-    goal = mdp.goal(_state(6), _aux(6))
+    aux = _aux(6)
+    aux["ray_distance"][:, 0] = torch.arange(6)
+    goal = mdp.goal(_state(6), aux)
     vision = goal[:, 670 : 670 + depth.num_pixels]
 
-    assert depth.calls == [(6, 3)]
     torch.testing.assert_close(vision[:3], torch.zeros_like(vision[:3]))
     torch.testing.assert_close(vision[3:, 0], torch.tensor([3.0, 4.0, 5.0]))
-
-    mdp.motion_share = 0.0
-    mdp.goal(_state(6), _aux(6))
-    assert depth.calls[-1] == (6, 0)
 
 
 def test_reference_goal_uses_stride_five_and_clamps_to_clip():

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any
 
 import torch
 
@@ -15,7 +15,7 @@ from unisupermimic_g1.robot import G1_JOINT_NAMES
 from unisupermimic_g1.robot import action_scale as joint_action_scale
 
 from ..codec import GenCoordCodec
-from ..perception.backends import DepthBackend
+from ..perception.ray_camera import RayCameraDepth
 from ..terrain.probe import TerrainProbe
 
 NUM_JOINTS = 29
@@ -31,12 +31,12 @@ TERMINATION_SOFTNESS = 0.02
 
 
 class VisualParkourMdp(MdpBase):
-    """G1 visual task heads with analytic/renderer-independent depth input.
+    """G1 visual task heads with a real-physics RayCamera depth input.
 
     The environment owns reset and physics writes. It publishes ``f``,
     ``terrain_id``, the episode camera noise and the lagged sensor state as aux
-    tensors. The learner's imagination advances the sensor state from its
-    predicted landing state, never by writing predictions into real physics.
+    tensors. RayScan depth is deliberately not part of the transition carrier:
+    imagined or offline goals fail closed instead of inventing a sensor sample.
     """
 
     uses_previous_action = True
@@ -57,7 +57,7 @@ class VisualParkourMdp(MdpBase):
         self,
         codec: GenCoordCodec,
         directions: torch.Tensor,
-        depth: DepthBackend,
+        depth: RayCameraDepth,
         terrain_probe: TerrainProbe | None = None,
         default_joint_pos: torch.Tensor | None = None,
         tracking_mdp: Any | None = None,
@@ -172,36 +172,21 @@ class VisualParkourMdp(MdpBase):
     def goal(self, state: FloatingBaseState, aux: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """Return ``motion reference (670D) || depth and direction (5061D)``.
 
-        Actor slots are contiguous: the motion prefix never reads the vision goal.
-        Analytic depth therefore casts rays only for the vision suffix. Lag samples
-        remain full-batch and the analytic camera preserves the original full-batch
-        pixel-noise draws, so active vision rows and generator advancement are exact.
+        RayScan is the only supported depth source. Its raw unit-ray distances
+        are converted for the complete batch before the contiguous vision suffix
+        is selected, preserving the sensor-noise RNG contract. No imagined goal
+        is allowed to synthesize or silently replace a missing RayScan sample.
         """
         batch = aux["f"].shape[0]
-        if "sensor_aux_history" in aux and "sensor_joint_history" in aux:
-            lag = torch.randint(3, 5, (batch,), device=aux["f"].device)
-            index = 4 - lag
-            rows = torch.arange(batch, device=aux["f"].device)
-            sensor_aux = aux["sensor_aux_history"][rows, index]
-            sensor_joint = aux["sensor_joint_history"][rows, index]
-        else:
-            sensor_aux = aux["sensor_aux"]
-            sensor_joint = aux["sensor_joint"]
         vision_start = int(round(batch * self.motion_share))
-        render_suffix = getattr(self.depth, "render_suffix", None)
-        if render_suffix is None:
-            # Non-analytic adapters keep the old full render until they provide the
-            # same RNG-preserving selected-row contract.
-            depth = self.depth(sensor_aux, sensor_joint, aux["terrain_id"], aux["camera_noise"])
-            vision_depth = depth[vision_start:]
-        else:
-            vision_depth = render_suffix(
-                sensor_aux,
-                sensor_joint,
-                aux["terrain_id"],
-                aux["camera_noise"],
-                vision_start,
+        ray_distance = aux.get("ray_distance")
+        if ray_distance is None:
+            raise RuntimeError(
+                "VisualParkourMdp.goal requires a real-physics RayScan sample; "
+                "imagined and offline depth goals are unsupported"
             )
+        depth = self.depth.process(ray_distance, aux["camera_noise"])
+        vision_depth = depth[vision_start:]
         depth = vision_depth.new_zeros(batch, int(getattr(self.depth, "num_pixels")))
         depth[vision_start:] = vision_depth
         direction = self.directions.to(depth.device)[aux["f"]]
@@ -385,12 +370,9 @@ class VisualParkourMdp(MdpBase):
             new.tracking_mdp = self.tracking_mdp.to(device)
         new.default_joint_pos = self.default_joint_pos.to(device)
         new.action_scale = self.action_scale.to(device)
-        if hasattr(self.depth, "body_pose") and hasattr(self.depth.body_pose, "to"):
-            new.depth = copy.deepcopy(self.depth)
-            new.depth.body_pose = self.depth.body_pose.to(device)
-            new.depth = cast(Any, new.depth).to(device)
-        else:
-            new.depth = self.depth
+        new.depth = copy.deepcopy(self.depth)
+        if hasattr(new.depth, "to"):
+            new.depth = new.depth.to(device)
         if self.terrain_probe is not None:
             new.terrain_probe = copy.deepcopy(self.terrain_probe)
             if hasattr(self.terrain_probe.body_pose, "to"):

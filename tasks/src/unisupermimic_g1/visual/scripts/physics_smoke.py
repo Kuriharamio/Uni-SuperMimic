@@ -1,4 +1,4 @@
-"""Run a real visual physics/reset/depth smoke against UniLab."""
+"""Run a real visual physics/reset/RayCamera smoke against UniLab."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from ..unilab_env import build_visual_env_from_hydra
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Validate reset, terrain aux, physics steps and analytic depth."""
+    """Validate reset, terrain aux, physics steps and RayCamera depth."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--terrain-dir", type=Path, required=True)
     parser.add_argument("--motion-library", type=Path, required=True)

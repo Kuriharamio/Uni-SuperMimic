@@ -3,7 +3,6 @@ import torch
 from unisupermimic_g1.visual.terrain.unilab import (
     UniLabTerrainBoxWriter,
     box_name,
-    materialize_camera_scene,
     materialize_scene_xml,
     mocap_box_xml,
 )
@@ -53,53 +52,3 @@ def test_box_xml_has_fixed_pool_names(tmp_path):
     materialize_scene_xml(source, target, count=2)
     generated = target.read_text()
     assert generated.count("parkour_box_") == 4
-
-
-def test_camera_scene_writes_radian_downward_pitch(tmp_path):
-    robot = tmp_path / "robot.xml"
-    scene = tmp_path / "scene.xml"
-    robot.write_text('<mujoco><body name="torso_link"></body></mujoco>')
-    scene.write_text('<mujoco><include file="robot.xml"/></mujoco>')
-    output_scene, output_robot = materialize_camera_scene(
-        scene,
-        robot,
-        tmp_path / "camera_scene.xml",
-        tmp_path / "camera_robot.xml",
-    )
-    assert output_scene.exists()
-    generated = output_robot.read_text()
-    assert 'name="parkour_depth"' in generated
-    assert 'euler="0.0 0.47123889803846897 0.0"' in generated
-
-
-def test_camera_scene_can_hide_only_camera_body_geometries(tmp_path):
-    import xml.etree.ElementTree as ET
-
-    robot = tmp_path / "robot.xml"
-    scene = tmp_path / "scene.xml"
-    robot.write_text(
-        '<mujoco><worldbody><body name="torso_link">'
-        '<geom name="torso_visual" type="sphere" size="1"/>'
-        '<body name="arm"><geom name="arm_visual" type="sphere" size="1"/></body>'
-        "</body></worldbody></mujoco>"
-    )
-    scene.write_text('<mujoco><include file="robot.xml"/></mujoco>')
-
-    _, output_robot = materialize_camera_scene(
-        scene,
-        robot,
-        tmp_path / "camera_scene.xml",
-        tmp_path / "camera_robot.xml",
-        hide_camera_body_geoms=True,
-        hidden_body_geoms=("arm",),
-    )
-
-    root = ET.fromstring(output_robot.read_text())
-    torso = root.find(".//body[@name='torso_link']")
-    arm = root.find(".//body[@name='arm']")
-    assert torso is not None
-    placeholder = torso.find("geom[@name='parkour_depth_mount_placeholder']")
-    assert placeholder is not None and placeholder.get("size") == "0.000001"
-    assert torso.find("geom[@name='torso_visual']") is None
-    assert torso.find("camera[@name='parkour_depth']") is not None
-    assert arm is not None and arm.find("geom[@name='arm_visual']") is None

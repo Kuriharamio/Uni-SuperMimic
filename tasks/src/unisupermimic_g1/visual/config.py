@@ -33,14 +33,11 @@ class VisualParkourConfig:
     action_noise_std: float = 0.1
     latent_bc_weight: float = 0.1
     probe_reach: float = 0.25
-    depth_backend: str = "analytic"
 
     def __post_init__(self) -> None:
-        """Reject invalid dimensions and unsupported depth backends early."""
+        """Reject invalid dimensions early."""
         if self.control_dt != self.sim_dt * self.decimation:
             raise ValueError("control_dt must equal sim_dt * decimation")
-        if self.depth_backend not in {"analytic", "unilab", "hybrid"}:
-            raise ValueError(f"unsupported depth backend: {self.depth_backend!r}")
         if self.history_length <= 0 or self.latent_dim <= 0 or self.direction_dim <= 0:
             raise ValueError("history_length, latent_dim and direction_dim must be positive")
         if self.latent_bc_weight < 0.0:
