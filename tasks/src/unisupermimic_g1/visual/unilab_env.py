@@ -235,6 +235,17 @@ class VisualParkourCommand(SuperMimicCommand):
         aux = self._visual_aux()
         if self.ray_distance is not None:
             aux["ray_distance"] = self.ray_distance
+        elif self.ray_renderer is not None and (
+            self.ray_renderer.term is None or not self.ray_renderer.term._bound
+        ):
+            # ObservationManager shape preparation can ask for the goal before
+            # the RayScan read phase is bound. Publish a shape-correct bootstrap
+            # goal once; real collection immediately replaces it after binding.
+            state = self.state()
+            mdp = cast(VisualParkourMdp, self.mdp)
+            reference = mdp._reference_goal(state, self.f)
+            empty = reference.new_zeros(reference.shape[0], mdp.goal_dim - reference.shape[-1])
+            return torch.cat((reference, empty), dim=-1)
         return self.mdp.goal(self.state(), aux)
 
     @torch.no_grad()
