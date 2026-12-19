@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -146,6 +147,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--checkpoint-every", type=int, default=2000)
     args = parser.parse_args(argv)
+    args.checkpoint_dir.expanduser().mkdir(parents=True, exist_ok=True)
     if args.env_factory is None:
         if args.dataset is None or args.data_root is None or args.asset_root is None:
             parser.error("use --dataset with --data-root and --asset-root, or provide --env-factory")
@@ -159,6 +161,31 @@ def main(argv: list[str] | None = None) -> None:
         factory_kwargs = {}
     if args.num_envs is not None:
         factory_kwargs["num_envs"] = args.num_envs
+    run_config = {
+        "run": {
+            "algo": "visual_parkour",
+            "dataset": args.dataset,
+            "factory": factory_spec,
+            "seed": args.seed,
+            "backend": "mjwarp",
+        },
+        "config": {
+            "data_root": None if args.data_root is None else str(args.data_root.expanduser().resolve()),
+            "asset_root": None if args.asset_root is None else str(args.asset_root.expanduser().resolve()),
+            "num_envs": args.num_envs,
+            "wm_batch": args.wm_batch,
+            "wm_batches": args.wm_batches,
+            "pi_batch": args.pi_batch,
+            "horizon": args.horizon,
+            "iterations": args.iterations,
+            "log_every": args.log_every,
+            "checkpoint_every": args.checkpoint_every,
+            "log_backend": args.log_backend,
+        },
+    }
+    (args.checkpoint_dir.expanduser() / "run_config.json").write_text(
+        json.dumps(run_config, indent=2) + "\n", encoding="utf-8"
+    )
     factory = _load_factory(factory_spec)
     env = factory(**factory_kwargs)
     summary = train_visual(

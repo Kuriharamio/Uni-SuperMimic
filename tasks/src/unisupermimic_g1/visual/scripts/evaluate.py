@@ -158,10 +158,26 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--data-root", type=Path, default=None)
     parser.add_argument("--asset-root", type=Path, default=None)
     parser.add_argument("--num-envs", type=int, default=None)
+    parser.add_argument("--run-dir", type=Path, default=None)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--mode", choices=("clock", "commander"), default="clock")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.run_dir is not None:
+        run_config_path = args.run_dir.expanduser() / "run_config.json"
+        if not run_config_path.is_file():
+            parser.error(f"run directory has no run_config.json: {run_config_path}")
+        payload = json.loads(run_config_path.read_text(encoding="utf-8"))
+        run_meta = payload.get("run", {})
+        saved_config = payload.get("config", {})
+        args.dataset = args.dataset or run_meta.get("dataset")
+        args.data_root = args.data_root or (
+            Path(saved_config["data_root"]) if saved_config.get("data_root") else None
+        )
+        args.asset_root = args.asset_root or (
+            Path(saved_config["asset_root"]) if saved_config.get("asset_root") else None
+        )
+        args.num_envs = args.num_envs or saved_config.get("num_envs")
 
     if args.env_factory is None:
         if args.dataset is None or args.data_root is None or args.asset_root is None:
