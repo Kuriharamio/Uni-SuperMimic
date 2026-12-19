@@ -151,19 +151,33 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--env-factory",
-        required=True,
-        help=(
-            "module:function returning a held-out eval environment; its public reset must "
-            "allow variant 8 and reset noise must already be disabled"
-        ),
+        default=None,
+        help="optional module:function returning a held-out eval environment",
     )
+    parser.add_argument("--dataset", choices=("php5", "parkour16"), default=None)
+    parser.add_argument("--data-root", type=Path, default=None)
+    parser.add_argument("--asset-root", type=Path, default=None)
+    parser.add_argument("--num-envs", type=int, default=None)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--mode", choices=("clock", "commander"), default="clock")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
 
+    if args.env_factory is None:
+        if args.dataset is None or args.data_root is None or args.asset_root is None:
+            parser.error("use --dataset with --data-root and --asset-root, or provide --env-factory")
+        factory_spec = f"unisupermimic_g1.visual.factories:build_{args.dataset}_ray_eval_env"
+        factory_kwargs: dict[str, Any] = {
+            "data_root": args.data_root,
+            "asset_root": args.asset_root,
+        }
+    else:
+        factory_spec = args.env_factory
+        factory_kwargs = {}
+    if args.num_envs is not None:
+        factory_kwargs["num_envs"] = args.num_envs
     checkpoint = load_light_checkpoint(args.checkpoint)
-    env = _load_factory(args.env_factory)()
+    env = _load_factory(factory_spec)(**factory_kwargs)
     try:
         result = evaluate_checkpoint(env, checkpoint, mode=args.mode)
     finally:
