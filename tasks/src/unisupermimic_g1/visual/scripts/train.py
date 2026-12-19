@@ -35,10 +35,12 @@ def train_visual(
     wm_batches: int | None = None,
     pi_batch: int | None = None,
     horizon: int | None = None,
-    console_log: bool = True,
+    log_backend: str = "tensorboard",
 ) -> dict[str, float | int | bool]:
     """Train a visual policy on a constructed SuperMimic environment."""
     settings = settings or VisualParkourConfig()
+    if log_backend not in {"tensorboard", "none", "no_print"}:
+        raise ValueError("log_backend must be 'tensorboard', 'none' or 'no_print'")
     mdp = env.supermimic_mdp
     actor = build_visual_actor(
         obs_dim=mdp.obs_dim,
@@ -98,8 +100,8 @@ def train_visual(
         backend="mjwarp",
         num_envs=env.num_envs,
         log_dir=checkpoint_dir,
-        console=console_log,
-        tensorboard=True,
+        console=log_backend != "no_print",
+        tensorboard=log_backend == "tensorboard",
     )
     return learner.train(run=RunConfig(iterations=iterations), sink=sink)
 
@@ -126,19 +128,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--wm-batches", type=int, default=None)
     parser.add_argument("--pi-batch", type=int, default=None)
     parser.add_argument("--horizon", type=int, default=None)
-    log_group = parser.add_mutually_exclusive_group()
-    log_group.add_argument(
-        "--console-log",
-        dest="console_log",
-        action="store_true",
-        default=True,
-        help="print per-iteration metrics to the terminal (default)",
-    )
-    log_group.add_argument(
-        "--no-console-log",
-        dest="console_log",
-        action="store_false",
-        help="write CSV/TensorBoard without terminal metrics",
+    parser.add_argument(
+        "--log-backend",
+        choices=("tensorboard", "none", "no_print"),
+        default="tensorboard",
+        help="match the original task logger modes (default: tensorboard)",
     )
     args = parser.parse_args(argv)
     if args.env_factory is None:
@@ -165,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
         wm_batches=args.wm_batches,
         pi_batch=args.pi_batch,
         horizon=args.horizon,
-        console_log=args.console_log,
+        log_backend=args.log_backend,
     )
     print(summary)
 
