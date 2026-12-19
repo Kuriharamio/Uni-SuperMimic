@@ -14,14 +14,14 @@ from ..config import VisualParkourConfig
 from ..models.factory import build_visual_actor
 
 
-def _load_factory(spec: str) -> Callable[[], Any]:
+def _load_factory(spec: str) -> Callable[..., Any]:
     module_name, separator, attribute = spec.partition(":")
     if not separator or not module_name or not attribute:
         raise ValueError("factory must use the form module:function")
     factory = getattr(importlib.import_module(module_name), attribute)
     if not callable(factory):
         raise TypeError(f"factory {spec!r} is not callable")
-    return cast(Callable[[], Any], factory)
+    return cast(Callable[..., Any], factory)
 
 
 def train_visual(
@@ -31,6 +31,10 @@ def train_visual(
     iterations: int,
     seed: int,
     settings: VisualParkourConfig | None = None,
+    wm_batch: int | None = None,
+    wm_batches: int | None = None,
+    pi_batch: int | None = None,
+    horizon: int | None = None,
 ) -> dict[str, float | int | bool]:
     """Train a visual policy on a constructed SuperMimic environment."""
     settings = settings or VisualParkourConfig()
@@ -45,11 +49,17 @@ def train_visual(
         feature_dim=settings.depth_feature_dim,
         no_sync=True,
     )
-    utd = env.num_envs * settings.replay_ratio / (settings.wm_batches * settings.wm_batch * 8)
+    effective_wm_batch = settings.wm_batch if wm_batch is None else wm_batch
+    effective_wm_batches = settings.wm_batches if wm_batches is None else wm_batches
+    effective_pi_batch = 4096 if pi_batch is None else pi_batch
+    effective_horizon = settings.horizon if horizon is None else horizon
+    if min(effective_wm_batch, effective_wm_batches, effective_pi_batch, effective_horizon) <= 0:
+        raise ValueError("batch sizes, wm_batches and horizon must be positive")
+    utd = env.num_envs * settings.replay_ratio / (effective_wm_batches * effective_wm_batch * 8)
     algorithm = SuperMimicConfig(
         buffer_steps=settings.buffer_steps,
         utd=utd,
-        horizon=settings.horizon,
+        horizon=effective_horizon,
         # The formal 4096-env workload fits without activation recomputation on
         # RTX 6000D; retaining activations removes a second full imagination pass.
         imag_checkpoint=False,
@@ -58,9 +68,9 @@ def train_visual(
         policy_hidden=settings.actor_hidden_dims,
         critic_hidden=settings.critic_hidden_dims,
         wm_window=settings.wm_window,
-        wm_batches=settings.wm_batches,
-        wm_batch=settings.wm_batch,
-        pi_batch=4096,
+        wm_batches=effective_wm_batches,
+        wm_batch=effective_wm_batch,
+        pi_batch=effective_pi_batch,
         lr=settings.learning_rate,
         lr_schedule="constant",
         pi_opt="muon",
@@ -102,12 +112,28 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--iterations", type=int, default=100_000)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--num-envs",
+        type=int,
+        default=None,
+        help="override the environment factory's num_envs argument",
+    )
+    parser.add_argument("--wm-batch", type=int, default=None)
+    parser.add_argument("--wm-batches", type=int, default=None)
+    parser.add_argument("--pi-batch", type=int, default=None)
+    parser.add_argument("--horizon", type=int, default=None)
     args = parser.parse_args(argv)
+    factory = _load_factory(args.env_factory)
+    env = factory(num_envs=args.num_envs) if args.num_envs is not None else factory()
     summary = train_visual(
-        _load_factory(args.env_factory)(),
+        env,
         args.checkpoint_dir,
         iterations=args.iterations,
         seed=args.seed,
+        wm_batch=args.wm_batch,
+        wm_batches=args.wm_batches,
+        pi_batch=args.pi_batch,
+        horizon=args.horizon,
     )
     print(summary)
 
