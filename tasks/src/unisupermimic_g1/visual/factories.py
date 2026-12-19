@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from .unilab_env import build_visual_env_from_hydra
 
 
-def _root(name: str, default: str) -> Path:
-    return Path(os.environ.get(name, default)).expanduser().resolve()
-
-
-def _build(terrain_dir: Path, motion_library: Path, *, num_envs: int, eval_mode: bool):
-    assets = _root("SVM_ASSET_ROOT", "/home/csy/svm-assets") / "parkour_g1"
+def _build(
+    terrain_dir: Path,
+    motion_library: Path,
+    *,
+    num_envs: int,
+    eval_mode: bool,
+    asset_root: str | Path,
+):
+    assets = Path(asset_root).expanduser().resolve() / "parkour_g1"
     return build_visual_env_from_hydra(
         terrain_dir,
         motion_library,
@@ -27,41 +29,53 @@ def _build(terrain_dir: Path, motion_library: Path, *, num_envs: int, eval_mode:
     )
 
 
-def build_php5_ray_env(*, num_envs: int = 4096):
-    data = _root("SVM_DATA_ROOT", "/home/csy/svm-data-extracted") / "php5"
+def build_php5_ray_env(
+    *, num_envs: int = 4096, data_root: str | Path, asset_root: str | Path
+):
+    data = Path(data_root).expanduser().resolve() / "php5"
     return _build(
         data / "php_g1_npz_split" / "train",
         data / "php_g1_train.pt",
         num_envs=num_envs,
         eval_mode=False,
+        asset_root=asset_root,
     )
 
 
-def build_php5_ray_eval_env(*, num_envs: int = 30):
-    data = _root("SVM_DATA_ROOT", "/home/csy/svm-data-extracted") / "php5"
+def build_php5_ray_eval_env(
+    *, num_envs: int = 30, data_root: str | Path, asset_root: str | Path
+):
+    data = Path(data_root).expanduser().resolve() / "php5"
     return _build(
         data / "php_g1_npz_split" / "test",
         data / "php_g1_test.pt",
         num_envs=num_envs,
         eval_mode=True,
+        asset_root=asset_root,
     )
 
 
-def build_parkour16_ray_env(*, num_envs: int = 4096):
-    data = _root("SVM_DATA_ROOT", "/home/csy/svm-data-extracted") / "parkour16"
+def build_parkour16_ray_env(
+    *, num_envs: int = 4096, data_root: str | Path, asset_root: str | Path
+):
+    data = Path(data_root).expanduser().resolve() / "parkour16"
     return _build(
         data / "php_stage6_split" / "train",
         data / "parkour16_g1_train.pt",
         num_envs=num_envs,
         eval_mode=False,
+        asset_root=asset_root,
     )
 
 
-def build_parkour16_ray_eval_env(*, num_envs: int = 296):
-    data = _root("SVM_DATA_ROOT", "/home/csy/svm-data-extracted") / "parkour16"
+def build_parkour16_ray_eval_env(
+    *, num_envs: int = 296, data_root: str | Path, asset_root: str | Path
+):
+    data = Path(data_root).expanduser().resolve() / "parkour16"
     return _build(
         data / "php_stage6_split" / "test",
         data / "parkour16_g1_test.pt",
         num_envs=num_envs,
         eval_mode=True,
+        asset_root=asset_root,
     )

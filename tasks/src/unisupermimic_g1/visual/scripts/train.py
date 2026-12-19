@@ -107,8 +107,11 @@ def main(argv: list[str] | None = None) -> None:
     """Construct an environment from ``--env-factory`` and start training."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--env-factory", required=True, help="module:function returning a SuperMimicEnv"
+        "--env-factory", default=None, help="optional module:function returning a SuperMimicEnv"
     )
+    parser.add_argument("--dataset", choices=("php5", "parkour16"), default=None)
+    parser.add_argument("--data-root", type=Path, default=None)
+    parser.add_argument("--asset-root", type=Path, default=None)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--iterations", type=int, default=100_000)
     parser.add_argument("--seed", type=int, default=0)
@@ -123,8 +126,21 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--pi-batch", type=int, default=None)
     parser.add_argument("--horizon", type=int, default=None)
     args = parser.parse_args(argv)
-    factory = _load_factory(args.env_factory)
-    env = factory(num_envs=args.num_envs) if args.num_envs is not None else factory()
+    if args.env_factory is None:
+        if args.dataset is None or args.data_root is None or args.asset_root is None:
+            parser.error("use --dataset with --data-root and --asset-root, or provide --env-factory")
+        factory_spec = f"unisupermimic_g1.visual.factories:build_{args.dataset}_ray_env"
+        factory_kwargs: dict[str, Any] = {
+            "data_root": args.data_root,
+            "asset_root": args.asset_root,
+        }
+    else:
+        factory_spec = args.env_factory
+        factory_kwargs = {}
+    if args.num_envs is not None:
+        factory_kwargs["num_envs"] = args.num_envs
+    factory = _load_factory(factory_spec)
+    env = factory(**factory_kwargs)
     summary = train_visual(
         env,
         args.checkpoint_dir,
