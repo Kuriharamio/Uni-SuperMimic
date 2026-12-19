@@ -36,6 +36,8 @@ def train_visual(
     pi_batch: int | None = None,
     horizon: int | None = None,
     log_backend: str = "tensorboard",
+    log_every: int = 10,
+    checkpoint_every: int = 2000,
 ) -> dict[str, float | int | bool]:
     """Train a visual policy on a constructed SuperMimic environment."""
     settings = settings or VisualParkourConfig()
@@ -103,7 +105,14 @@ def train_visual(
         console=log_backend != "no_print",
         tensorboard=log_backend == "tensorboard",
     )
-    return learner.train(run=RunConfig(iterations=iterations), sink=sink)
+    return learner.train(
+        run=RunConfig(
+            iterations=iterations,
+            log_every=log_every,
+            checkpoint_every=checkpoint_every,
+        ),
+        sink=sink,
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -134,6 +143,8 @@ def main(argv: list[str] | None = None) -> None:
         default="tensorboard",
         help="match the original task logger modes (default: tensorboard)",
     )
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--checkpoint-every", type=int, default=2000)
     args = parser.parse_args(argv)
     if args.env_factory is None:
         if args.dataset is None or args.data_root is None or args.asset_root is None:
@@ -160,6 +171,8 @@ def main(argv: list[str] | None = None) -> None:
         pi_batch=args.pi_batch,
         horizon=args.horizon,
         log_backend=args.log_backend,
+        log_every=args.log_every,
+        checkpoint_every=args.checkpoint_every,
     )
     print(summary)
 
