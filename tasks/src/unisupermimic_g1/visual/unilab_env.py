@@ -480,6 +480,21 @@ def make_visual_env(
         raise
 
 
+def register_visual_env_task(backend: str = "mjwarp") -> None:
+    """Register the visual task config and selected backend once per process."""
+    from unilab.base import registry
+    from unilab.training import ensure_registries
+
+    ensure_registries()
+    task_name = "VisualParkourG1"
+    registered = registry.list_registered_envs()
+    if task_name not in registered:
+        registry.register_env_config(task_name, ManagerBasedRlEnvCfg)
+        registered = registry.list_registered_envs()
+    if backend not in registered[task_name]["available_backends"]:
+        registry.register_env(task_name, make_visual_env, sim_backend=backend)
+
+
 def _configure_single_model_scene(cfg: Any, scene_xml: Path, mjcf_path: Path) -> None:
     """Configure the preferred fixed-topology model-file scene with mocap boxes."""
     from omegaconf import OmegaConf
@@ -886,14 +901,10 @@ def build_visual_env_from_hydra(
     """
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
-    from unilab.base import registry
     from unilab.base.config_adapter import EnvConfigAdapter, create_env
-    from unilab.training import ensure_registries
 
-    ensure_registries()
+    register_visual_env_task(backend)
     task_name = "VisualParkourG1"
-    registry.register_env_config(task_name, ManagerBasedRlEnvCfg)
-    registry.register_env(task_name, make_visual_env, sim_backend=backend)
     config_dir = (Path.cwd() / "tasks/src/unisupermimic_g1/conf/supermimic").resolve()
     with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
         cfg = compose(config_name="config")
@@ -949,9 +960,7 @@ def build_visual_env_from_hydra(
             max_distance=ray_distance_limit,
             min_distance=0.0,
             attachment_body_name="torso_link",
-            excluded_body_names=(
-                "robot/torso_link" if scene_mode == "composed" else "torso_link",
-            ),
+            excluded_body_names=("robot/torso_link" if scene_mode == "composed" else "torso_link",),
             alignment="body",
             caster="uniray",
             sensor_offset=(0.01, 0.01, 0.44),
@@ -999,6 +1008,131 @@ def build_visual_env_from_hydra(
     )
 
 
+def build_visual_env_from_config(
+    cfg: Any,
+    *,
+    num_envs: int,
+    backend: str | None = None,
+    eval_mode: bool = False,
+    learner_device: str | None = None,
+) -> VisualParkourManagerBasedRlEnv:
+    """Build the visual environment from the selected shared Hydra task config."""
+    from omegaconf import OmegaConf
+    from unilab.base.config_adapter import EnvConfigAdapter, create_env
+    from unilab.base.process_device import apply_collector_tensor_device_override
+    from unilab.training.tensor_runtime import select_collector_tensor_device
+
+    from unisupermimic_g1.asset_paths import resolve_visual_mjcf_path, resolve_visual_scene_path
+
+    backend = backend or str(cfg.training.sim_backend)
+    register_visual_env_task(backend)
+    task_name = "VisualParkourG1"
+    OmegaConf.set_struct(cfg, False)
+    OmegaConf.update(cfg, "training.task_name", task_name, merge=False)
+    OmegaConf.update(cfg, "training.sim_backend", backend, merge=False)
+
+    motion = OmegaConf.to_container(cfg.env.commands.motion, resolve=True)
+    if not isinstance(motion, dict):
+        raise TypeError("env.commands.motion must resolve to a mapping")
+    motion_files = motion.get("motion_files")
+    if not isinstance(motion_files, list) or len(motion_files) != 1:
+        raise ValueError("visual parkour requires one packed motion library in motion_files")
+    root = Path.cwd()
+
+    def resolve_data_path(value: str | Path) -> str:
+        path = Path(value).expanduser()
+        return str((root / path).resolve() if not path.is_absolute() else path.resolve())
+
+    scene_xml = Path(resolve_visual_scene_path(str(cfg.env.scene.model_file))).resolve()
+    mjcf_path = Path(resolve_visual_mjcf_path(str(motion.get("mjcf_path", "")))).resolve()
+    terrain_dir = Path(resolve_data_path(motion.get("terrain_dir", "")))
+    motion_library = Path(resolve_data_path(motion_files[0]))
+    if backend == "mjwarp":
+        # Parkour contacts need larger capacities than the tracking task defaults.
+        OmegaConf.update(cfg, "env.mjwarp_nconmax", 320, merge=False)
+        OmegaConf.update(cfg, "env.mjwarp_njmax", 600, merge=False)
+    if backend != "mjwarp" or bool(motion.get("write_geom_sizes", True)):
+        OmegaConf.update(cfg, "env.autoreset_cuda_graph", False, merge=False)
+
+    _configure_single_model_scene(cfg, scene_xml, mjcf_path)
+    if not bool(motion.get("ray_camera", True)):
+        raise ValueError("RayCamera is the only supported visual depth source")
+    import mujoco
+    from unilab.envs.mdp import RayCameraPatternCfg, RayPatternCfg
+
+    tracked_model = mujoco.MjModel.from_xml_path(str(mjcf_path))
+    tracked_bodies = tuple(
+        tracked_model.body(index).name
+        for index in range(1, tracked_model.nbody)
+        if tracked_model.body(index).name
+    )
+    OmegaConf.update(cfg, "env.scene.tracked_body_names", tracked_bodies, merge=False)
+    global _RAY_PATTERN
+    ray_distance_limit = max_ray_distance(58, 87, 47.464, 53.465, 43.5, 28.0, 3.0)
+    _RAY_PATTERN = RayPatternCfg(
+        entity_name="robot",
+        pattern=RayCameraPatternCfg(
+            width=87,
+            height=58,
+            fx=47.464,
+            fy=53.465,
+            cx=43.5,
+            cy=28.0,
+            forward=(math.cos(math.radians(27.0)), 0.0, -math.sin(math.radians(27.0))),
+            up=(math.sin(math.radians(27.0)), 0.0, math.cos(math.radians(27.0))),
+        ),
+        max_distance=ray_distance_limit,
+        min_distance=0.0,
+        attachment_body_name="torso_link",
+        excluded_body_names=("torso_link",),
+        alignment="body",
+        caster="uniray",
+        sensor_offset=(0.01, 0.01, 0.44),
+        sync_geometry=True,
+    )
+    setattr(visual_ray_scan, "ray_pattern", _RAY_PATTERN)
+    ray_group = {
+        "terms": {
+            "depth": {
+                "func": "unisupermimic_g1.visual.unilab_env.visual_ray_scan",
+                "params": {},
+            }
+        },
+        "concatenate_terms": True,
+    }
+    observations = {key: cfg.env.observations[key] for key in cfg.env.observations.keys()}
+    OmegaConf.update(
+        cfg, "env.observations", {"ray_camera": ray_group, **observations}, merge=False
+    )
+    motion.update(
+        {
+            "motion_files": [str(motion_library)],
+            "terrain_dir": str(terrain_dir),
+            "mjcf_path": str(mjcf_path),
+            "goal_frames": 1,
+            "history_length": 10,
+            "compile": False,
+            "context_dim": 33,
+            "eval_mode": eval_mode,
+            "reset_noise": not eval_mode,
+            "write_geom_sizes": bool(motion.get("write_geom_sizes", True)),
+            "use_mocap": True,
+        }
+    )
+    OmegaConf.update(cfg, "env.commands.motion", motion, merge=False)
+    override = EnvConfigAdapter(cfg, root_dir=root).build_task_env_cfg_override()
+    override = apply_collector_tensor_device_override(
+        override,
+        backend,
+        collector_tensor_device=select_collector_tensor_device(cfg),
+        learner_device=learner_device,
+    )
+    return cast(
+        VisualParkourManagerBasedRlEnv,
+        create_env(cfg, num_envs=num_envs, env_cfg_override=override, task_name=task_name),
+    )
+
+
 def _rotation_to_quat(rotation: torch.Tensor) -> torch.Tensor:
     from unisupermimic.contracts.geometry import mat_to_quat
 
@@ -1023,4 +1157,5 @@ __all__ = [
     "VisualParkourCommandCfg",
     "VisualParkourManagerBasedRlEnv",
     "make_visual_env",
+    "register_visual_env_task",
 ]

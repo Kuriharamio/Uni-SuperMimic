@@ -17,12 +17,11 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 
-from unisupermimic import ALGORITHM, CHECKPOINT_FORMAT, ActorRunner
+from unisupermimic import ALGORITHM, CHECKPOINT_FORMAT, ActorRunner, SuperMimicConfig
 from unisupermimic.contracts import spec_mismatches, task_spec
+from unisupermimic_g1.architectures import actor_factory_for_spec, model_spec_from_checkpoint
 
 from ..evaluation import CommanderActorRunner, CommanderCfg, evaluate_clock, evaluate_commander
-from ..mdp.visual import DIRECTION_DIM, REFERENCE_GOAL_DIM
-from ..models.factory import build_visual_actor
 from .train import _load_factory
 
 _LIGHT_CHECKPOINT = re.compile(r"ckpt_[0-9]+[.]pt$")
@@ -74,21 +73,13 @@ def build_deployed_actor(env: Any, checkpoint: Mapping[str, Any]) -> nn.Module:
         or not hasattr(depth_config, "width")
     ):
         raise TypeError("visual MDP depth backend must expose its image shape")
-    model_spec = checkpoint.get("model_spec")
-    feature_dim = 128
-    if isinstance(model_spec, dict):
-        feature_dim = int(model_spec.get("feature_dim", feature_dim))
-    actor = build_visual_actor(
-        obs_dim=int(mdp.obs_dim),
-        action_dim=int(mdp.codec.action_dim),
-        history_length=int(mdp.history_length),
-        image_shape=(int(depth_config.height), int(depth_config.width)),
-        command_dim=DIRECTION_DIM,
-        motion_goal_dim=REFERENCE_GOAL_DIM,
-        latent_dim=int(config["z_dim"]),
-        hidden_dims=tuple(config["policy_hidden"]),
-        feature_dim=feature_dim,
-        no_sync=bool(config.get("no_sync", False)),
+    model_spec = model_spec_from_checkpoint(checkpoint)
+    actor = actor_factory_for_spec(model_spec)(
+        mdp,
+        SuperMimicConfig(
+            amp=str(config.get("amp", "none")),
+            no_sync=bool(config.get("no_sync", False)),
+        ),
     ).to(env.device)
     actor.set_slot_mix({"motion": 0.0, "vision": 1.0})
     # Goal production and actor routing share the same contiguous slot contract.
@@ -180,8 +171,8 @@ def main(argv: list[str] | None = None) -> None:
         args.num_envs = args.num_envs or saved_config.get("num_envs")
 
     if args.env_factory is None:
-        if args.dataset is None or args.data_root is None or args.asset_root is None:
-            parser.error("use --dataset with --data-root and --asset-root, or provide --env-factory")
+        if args.dataset is None or args.data_root is None:
+            parser.error("use --dataset with --data-root, or provide --env-factory")
         factory_spec = f"unisupermimic_g1.visual.factories:build_{args.dataset}_ray_eval_env"
         factory_kwargs: dict[str, Any] = {
             "data_root": args.data_root,

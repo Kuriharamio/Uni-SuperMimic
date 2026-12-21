@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -14,6 +15,7 @@ def prepare_parkour_g1_asset(
     target: str | Path,
     *,
     mesh_dir: str | Path | None = None,
+    meshdir: str | None = None,
     overwrite: bool = False,
 ) -> Path:
     """Create the primitive-collision G1 asset used by visual parkour.
@@ -33,7 +35,10 @@ def prepare_parkour_g1_asset(
     if compiler is None:
         raise ValueError(f"{source_path}: missing compiler")
     compiler.set(
-        "meshdir", str(Path(mesh_dir).resolve() if mesh_dir else source_path.parent / "assets")
+        "meshdir",
+        meshdir
+        if meshdir is not None
+        else str(Path(mesh_dir).resolve() if mesh_dir else source_path.parent / "assets"),
     )
     option = root.find("option")
     if option is None:
@@ -111,7 +116,8 @@ def prepare_parkour_scene(
     includes = re.findall(r'<include file="([^"]+)"\s*/>', xml)
     if len(includes) != 1:
         raise ValueError(f"{source}: expected exactly one robot include")
-    xml = xml.replace(includes[0], str(Path(robot_target).resolve()))
+    robot_relative = Path(os.path.relpath(Path(robot_target).resolve(), target.parent)).as_posix()
+    xml = xml.replace(includes[0], robot_relative)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(xml, encoding="utf-8")
     return target

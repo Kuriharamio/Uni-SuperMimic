@@ -85,7 +85,7 @@ def materialize_scene_xml(
         raise ValueError(f"expected exactly one </worldbody> in {source_path}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(
-        xml.replace(marker, mocap_box_xml(count) + "\\n" + marker), encoding="utf-8"
+        xml.replace(marker, mocap_box_xml(count) + "\n" + marker), encoding="utf-8"
     )
     return target_path
 

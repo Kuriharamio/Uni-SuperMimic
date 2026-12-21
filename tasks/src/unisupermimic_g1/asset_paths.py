@@ -6,6 +6,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 G1_MODEL_DIR = PACKAGE_ROOT / "assets" / "robots" / "g1"
 DEFAULT_SCENE = G1_MODEL_DIR / "scene_supermimic.xml"
 DEFAULT_MODEL = G1_MODEL_DIR / "supermimic.xml"
+DEFAULT_PARKOUR_SCENE = G1_MODEL_DIR / "scene_parkour_g1_boxes.xml"
+DEFAULT_PARKOUR_MODEL = G1_MODEL_DIR / "parkour_g1.xml"
 _REPOSITORY_MODEL_ROOT = "tasks/src/unisupermimic_g1/assets/robots/g1"
 
 
@@ -25,3 +27,13 @@ def resolve_scene_path(value: str) -> str:
 def resolve_mjcf_path(value: str) -> str:
     """Resolve the default robot model from a checkout to its installed package copy."""
     return _resolve_default(value, DEFAULT_MODEL)
+
+
+def resolve_visual_scene_path(value: str) -> str:
+    """Resolve the packaged visual scene when a config carries its checkout path."""
+    return _resolve_default(value, DEFAULT_PARKOUR_SCENE)
+
+
+def resolve_visual_mjcf_path(value: str) -> str:
+    """Resolve the packaged visual robot when a config carries its checkout path."""
+    return _resolve_default(value, DEFAULT_PARKOUR_MODEL)

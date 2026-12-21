@@ -25,6 +25,7 @@ dependencies = [
     # Follows UniLab 1.7.0's MuJoCo 4.1 runtime line (mjwarp + mujoco extras).
     "mujoco~=4.1.0",
     "pillow>=10",
+    "gdown>=5.2",
 ]
 
 [project.optional-dependencies]
@@ -34,10 +35,9 @@ mjwarp = ["unilab[mjwarp]==1.7.0"]
 [project.scripts]
 unisupermimic-train = "unisupermimic_g1.scripts.train_supermimic:cli"
 unisupermimic-eval = "unisupermimic_g1.evaluate:main"
+unisupermimic-prepare = "unisupermimic_g1.prepare:main"
 unisupermimic-video = "unisupermimic_g1.render:main"
 unisupermimic-boneseed = "unisupermimic_g1.data.boneseed:main"
-unisupermimic-parkour-train = "unisupermimic_g1.visual.scripts.train:main"
-unisupermimic-parkour-eval = "unisupermimic_g1.visual.scripts.evaluate:main"
 unisupermimic-parkour-data = "unisupermimic_g1.visual.data.cli:main"
 unisupermimic-parkour-physics-smoke = "unisupermimic_g1.visual.scripts.physics_smoke:main"
 
