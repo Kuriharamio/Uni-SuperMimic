@@ -15,19 +15,29 @@ class DummyDepth:
         del noise
         return torch.zeros_like(raw_distance)
 
+    def process_suffix(self, raw_distance, noise, *, start):
+        del noise
+        self.last_suffix = (raw_distance.shape[0], start)
+        return torch.zeros_like(raw_distance)
+
 
 class SelectedDepth(DummyDepth):
     def process(self, raw_distance, noise):
         del noise
         return raw_distance
 
+    def process_suffix(self, raw_distance, noise, *, start):
+        del noise
+        self.last_suffix = (raw_distance.shape[0], start)
+        return raw_distance
+
 
 class ExternalRayRenderer:
     def __init__(self):
-        self.calls = 0
+        self.calls = []
 
-    def __call__(self, state, terrain_ids):
-        self.calls += 1
+    def __call__(self, state, terrain_ids, *, env_ids):
+        self.calls.append((state, terrain_ids, env_ids))
         return torch.ones(state[0].shape[0], 58 * 87, device=terrain_ids.device)
 
 
@@ -116,6 +126,7 @@ def _mdp(
     depth=None,
     terrain_probe=None,
     ray_renderer=None,
+    motion_share=0.5,
 ):
     return VisualParkourMdp(
         GenCoordCodec(29, torch.zeros(29)),
@@ -125,6 +136,7 @@ def _mdp(
         default_joint_pos=default_joint_pos,
         tracking_mdp=DummyTrackingMdp() if tracking else None,
         action_scale=torch.ones(29) if action_scale is None else action_scale,
+        motion_share=motion_share,
         ray_renderer=ray_renderer,
     )
 
@@ -148,21 +160,32 @@ def test_visual_mdp_delegates_proprio_noise_to_tracking_mdp():
 
 
 def test_goal_rejects_missing_real_ray_scan_without_external_renderer():
-    mdp = _mdp(tracking=False)
+    mdp = _mdp(tracking=False, motion_share=0.0)
     aux = _aux(1)
     del aux["ray_distance"]
     with pytest.raises(RuntimeError, match="external RayCamera renderer"):
         mdp.goal(_state(1), aux)
 
 
-def test_goal_uses_explicit_external_ray_renderer_for_imagination():
+def test_goal_uses_explicit_external_ray_renderer_for_imagination(monkeypatch):
     renderer = ExternalRayRenderer()
-    mdp = _mdp(tracking=False, ray_renderer=renderer)
-    aux = _aux(1)
+    mdp = _mdp(tracking=False, ray_renderer=renderer, motion_share=0.5)
+    aux = _aux(4)
     del aux["ray_distance"]
-    goal = mdp.goal(_state(1), aux)
-    assert goal.shape == (1, 5731)
-    assert renderer.calls == 1
+    for row in range(4):
+        aux["sensor_aux_history"][row, :, 0] = torch.arange(5) + 100 * row
+        aux["sensor_aux_history"][row, :, 3] = 1.0
+        aux["sensor_joint_history"][row, :, 0] = torch.arange(5) + 100 * row
+    lag = torch.tensor([3, 4])
+    monkeypatch.setattr(torch, "randint", lambda *args, **kwargs: lag)
+    goal = mdp.goal(_state(4), aux)
+    assert goal.shape == (4, 5731)
+    assert len(renderer.calls) == 1
+    seen, terrain, env_ids = renderer.calls[0]
+    assert env_ids.tolist() == [2, 3]
+    assert terrain.tolist() == [0, 0]
+    assert seen[0][:, 0].tolist() == [201.0, 300.0]
+    assert seen[4][:, 0].tolist() == [201.0, 300.0]
 
 
 def test_goal_routes_only_contiguous_vision_slots():
@@ -175,6 +198,7 @@ def test_goal_routes_only_contiguous_vision_slots():
 
     torch.testing.assert_close(vision[:3], torch.zeros_like(vision[:3]))
     torch.testing.assert_close(vision[3:, 0], torch.tensor([3.0, 4.0, 5.0]))
+    assert depth.last_suffix == (3, 3)
 
 
 def test_reference_goal_uses_stride_five_and_clamps_to_clip():

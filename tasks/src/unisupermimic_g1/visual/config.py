@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-DEFAULT_PARKOUR16_VECTOR_STEPS = 90_000
+DEFAULT_PARKOUR16_ITERATIONS = 100_001
 
 
 @dataclass(frozen=True)
@@ -24,8 +24,7 @@ class VisualParkourConfig:
     wm_hidden_dims: tuple[int, ...] = (2048, 2048, 2048)
     wm_batch: int = 2048
     wm_batches: int = 10
-    # The reference samples 8 frames and scores the 7 transitions between them.
-    wm_window: int = 7
+    wm_window: int = 8
     horizon: int = 32
     gamma: float = 0.99
     lam: float = 0.95
@@ -76,25 +75,33 @@ def visual_utd(
     )
 
 
-def vector_steps_for_iterations(iterations: int, utd: float) -> int:
-    """Match learner fractional collection accumulation for a run length."""
+def vector_steps_for_iterations(
+    iterations: int, utd: float, *, collect_once_per_iteration: bool = False
+) -> int:
+    """Return collected vector steps for the selected update schedule."""
     if isinstance(iterations, bool) or iterations < 0:
         raise ValueError("iterations must be a non-negative integer")
     if utd <= 0.0:
         raise ValueError("utd must be positive")
-    # The learner adds 1 / utd each iteration and collects its integer part.
+    if collect_once_per_iteration:
+        return iterations
+    # The legacy learner adds 1 / utd each iteration and collects its integer part.
     # A small tolerance avoids losing an exact integer to binary rounding.
     import math
 
     return math.floor(iterations / utd + 1.0e-9)
 
 
-def iterations_for_vector_steps(vector_steps: int, utd: float) -> int:
+def iterations_for_vector_steps(
+    vector_steps: int, utd: float, *, collect_once_per_iteration: bool = False
+) -> int:
     """Return the smallest iteration count collecting at least ``vector_steps``."""
     if isinstance(vector_steps, bool) or vector_steps <= 0:
         raise ValueError("vector_steps must be a positive integer")
     if utd <= 0.0:
         raise ValueError("utd must be positive")
+    if collect_once_per_iteration:
+        return vector_steps
     import math
 
     iterations = max(1, math.ceil(vector_steps * utd))
@@ -103,10 +110,39 @@ def iterations_for_vector_steps(vector_steps: int, utd: float) -> int:
     return iterations
 
 
+def scheduled_update_count(
+    iterations: int,
+    utd: float,
+    *,
+    collect_once_per_iteration: bool,
+    start_iteration: int = 0,
+) -> int:
+    """Count learner updates in a run segment using the official fractional schedule."""
+    if isinstance(iterations, bool) or iterations < 0:
+        raise ValueError("iterations must be a non-negative integer")
+    if isinstance(start_iteration, bool) or start_iteration < 0:
+        raise ValueError("start_iteration must be a non-negative integer")
+    if utd <= 0.0:
+        raise ValueError("utd must be positive")
+    if not collect_once_per_iteration:
+        return iterations
+    credit = 1.0
+    for _ in range(start_iteration):
+        updates = int(credit)
+        credit += utd - updates
+    total = 0
+    for _ in range(iterations):
+        updates = int(credit)
+        credit += utd - updates
+        total += updates
+    return total
+
+
 __all__ = [
-    "DEFAULT_PARKOUR16_VECTOR_STEPS",
+    "DEFAULT_PARKOUR16_ITERATIONS",
     "VisualParkourConfig",
     "iterations_for_vector_steps",
+    "scheduled_update_count",
     "vector_steps_for_iterations",
     "visual_utd",
 ]

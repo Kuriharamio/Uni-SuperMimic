@@ -14,9 +14,10 @@ import torch
 from unisupermimic import RunConfig, SuperMimicConfig, SuperMimicLearner, SuperMimicLogger
 
 from ..config import (
-    DEFAULT_PARKOUR16_VECTOR_STEPS,
+    DEFAULT_PARKOUR16_ITERATIONS,
     VisualParkourConfig,
     iterations_for_vector_steps,
+    scheduled_update_count,
     vector_steps_for_iterations,
     visual_utd,
 )
@@ -61,6 +62,7 @@ def build_visual_algorithm(
     algorithm = SuperMimicConfig(
         buffer_steps=settings.buffer_steps,
         utd=utd,
+        collect_once_per_iteration=True,
         horizon=effective_horizon,
         # The formal 4096-env workload fits without activation recomputation on
         # RTX 6000D; retaining activations removes a second full imagination pass.
@@ -78,6 +80,7 @@ def build_visual_algorithm(
         pi_opt="muon",
         wm_opt="muon",
         action_noise_std=settings.action_noise_std,
+        action_clip=None,
         gamma=settings.gamma,
         lam=settings.lam,
         normalize_values=False,
@@ -102,7 +105,9 @@ def build_visual_algorithm(
         "horizon": effective_horizon,
         "replay_ratio": settings.replay_ratio,
         "utd": utd,
-        "vector_steps_per_iteration": 1.0 / utd,
+        "collect_once_per_iteration": True,
+        "vector_steps_per_iteration": 1.0,
+        "updates_per_iteration": utd,
         "physical_transitions_per_vector_step": int(env.num_envs),
     }
     return algorithm, accounting
@@ -123,7 +128,7 @@ def train_visual(
     resume: str | Path | None = None,
     log_backend: str = "tensorboard",
     log_every: int = 10,
-    checkpoint_every: int = 2000,
+    checkpoint_every: int = 5000,
 ) -> dict[str, float | int | bool]:
     """Train a visual policy on a constructed SuperMimic environment."""
     settings = settings or VisualParkourConfig()
@@ -195,7 +200,7 @@ def main(argv: list[str] | None = None) -> None:
         "--vector-steps",
         type=int,
         default=None,
-        help="target collected vector control steps; Parkour16 defaults to its official 90,000-step budget",
+        help="target collected vector control steps (one step per official learner iteration)",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -216,7 +221,7 @@ def main(argv: list[str] | None = None) -> None:
         help="match the original task logger modes (default: tensorboard)",
     )
     parser.add_argument("--log-every", type=int, default=10)
-    parser.add_argument("--checkpoint-every", type=int, default=2000)
+    parser.add_argument("--checkpoint-every", type=int, default=5000)
     args = parser.parse_args(argv)
     if args.iterations is not None and args.vector_steps is not None:
         parser.error("--iterations and --vector-steps are mutually exclusive")
@@ -262,13 +267,18 @@ def main(argv: list[str] | None = None) -> None:
     )
     target_vector_steps = args.vector_steps
     if args.iterations is None:
-        if target_vector_steps is None:
-            if args.dataset != "parkour16":
-                parser.error(
-                    "PHP5 or a custom factory requires explicit --iterations or --vector-steps"
-                )
-            target_vector_steps = DEFAULT_PARKOUR16_VECTOR_STEPS
-        iterations = iterations_for_vector_steps(target_vector_steps, algorithm.utd)
+        if target_vector_steps is not None:
+            iterations = iterations_for_vector_steps(
+                target_vector_steps,
+                algorithm.utd,
+                collect_once_per_iteration=algorithm.collect_once_per_iteration,
+            )
+        elif args.dataset == "parkour16":
+            iterations = DEFAULT_PARKOUR16_ITERATIONS
+        else:
+            parser.error(
+                "PHP5 or a custom factory requires explicit --iterations or --vector-steps"
+            )
     else:
         iterations = args.iterations
     planned_iterations = iterations - resume_iteration
@@ -276,7 +286,17 @@ def main(argv: list[str] | None = None) -> None:
         parser.error(
             f"--iterations={iterations} must be greater than resume iteration {resume_iteration}"
         )
-    planned_vector_steps = vector_steps_for_iterations(planned_iterations, algorithm.utd)
+    planned_vector_steps = vector_steps_for_iterations(
+        planned_iterations,
+        algorithm.utd,
+        collect_once_per_iteration=algorithm.collect_once_per_iteration,
+    )
+    scheduled_updates = scheduled_update_count(
+        planned_iterations,
+        algorithm.utd,
+        collect_once_per_iteration=algorithm.collect_once_per_iteration,
+        start_iteration=resume_iteration,
+    )
     run_config = {
         "run": {
             "algo": "visual_parkour",
@@ -301,21 +321,23 @@ def main(argv: list[str] | None = None) -> None:
             "horizon": accounting["horizon"],
             "replay_ratio": accounting["replay_ratio"],
             "utd": accounting["utd"],
+            "collect_once_per_iteration": accounting["collect_once_per_iteration"],
+            "scheduled_updates": scheduled_updates,
             "start_iteration": resume_iteration,
             "iterations": iterations,
             "planned_iterations": planned_iterations,
             "target_vector_steps": target_vector_steps,
             "planned_vector_steps": planned_vector_steps,
             "physical_transitions": planned_vector_steps * int(accounting["num_envs"]),
-            "wm_updates": planned_iterations * int(accounting["wm_batches"]),
+            "wm_updates": scheduled_updates * int(accounting["wm_batches"]),
             "wm_transition_samples": (
-                planned_iterations
+                scheduled_updates
                 * int(accounting["wm_batches"])
                 * int(accounting["wm_batch"])
                 * int(accounting["wm_window"])
             ),
-            "policy_updates": planned_iterations,
-            "imagined_transitions": planned_iterations
+            "policy_updates": scheduled_updates,
+            "imagined_transitions": scheduled_updates
             * int(accounting["pi_batch"])
             * int(accounting["horizon"]),
             "log_every": args.log_every,

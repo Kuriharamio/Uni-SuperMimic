@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn as nn
@@ -27,6 +28,23 @@ class RayCameraDepthConfig:
             raise ValueError("RayCamera image dimensions must be positive")
         if not 0.0 <= self.near < self.far:
             raise ValueError("RayCamera requires 0 <= near < far")
+
+
+def max_ray_distance(
+    height: int,
+    width: int,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    far: float,
+) -> float:
+    """Cover ``far`` optical-axis metres along the most oblique pixel ray."""
+    if height <= 0 or width <= 0 or min(fx, fy, far) <= 0.0:
+        raise ValueError("camera size, focal lengths and far plane must be positive")
+    max_du = max(abs(0.5 - cx), abs(width - 0.5 - cx))
+    max_dv = max(abs(0.5 - cy), abs(height - 0.5 - cy))
+    return far * math.sqrt(1.0 + (max_du / fx) ** 2 + (max_dv / fy) ** 2)
 
 
 def apply_mount_noise(
@@ -147,10 +165,25 @@ class RayCameraDepth(nn.Module):
             ).flatten(1)
         return (depth - self.config.near) / (self.config.far - self.config.near) - 0.5
 
+    def process_suffix(
+        self,
+        raw_distance: torch.Tensor,
+        episode_noise: torch.Tensor | None,
+        *,
+        start: int,
+    ) -> torch.Tensor:
+        """Process only selected vision rows from a full-batch noise record."""
+        if raw_distance.ndim != 2 or not 0 <= start:
+            raise ValueError("selected RayCamera depth needs a valid batch suffix")
+        if episode_noise is not None and episode_noise.shape[0] < start + raw_distance.shape[0]:
+            raise ValueError("episode_noise does not cover the selected depth suffix")
+        selected_noise = None if episode_noise is None else episode_noise[start:]
+        return self.process(raw_distance, selected_noise)
+
     def forward(
         self, raw_distance: torch.Tensor, episode_noise: torch.Tensor | None = None
     ) -> torch.Tensor:
         return self.process(raw_distance, episode_noise)
 
 
-__all__ = ["RayCameraDepth", "RayCameraDepthConfig", "apply_mount_noise"]
+__all__ = ["RayCameraDepth", "RayCameraDepthConfig", "apply_mount_noise", "max_ray_distance"]

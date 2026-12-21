@@ -1036,6 +1036,33 @@ def test_close_releases_the_cuda_graphs_and_train_reports_the_last_period(tmp_pa
         learner.train()
 
 
+def test_official_fractional_schedule_collects_each_iteration_and_updates_by_ratio(tmp_path) -> None:
+    env = FakeEnv()
+    config = make_config(utd=0.4, wm_window=8, collect_once_per_iteration=True)
+    learner = SuperMimicLearner(env, config, tmp_path)
+    wm_calls = 0
+    policy_calls = 0
+    wm_update = learner.wm_update
+    policy_update = learner.policy_update
+
+    def count_wm_update():
+        nonlocal wm_calls
+        wm_calls += 1
+        return wm_update()
+
+    def count_policy_update():
+        nonlocal policy_calls
+        policy_calls += 1
+        return policy_update()
+
+    learner.wm_update = count_wm_update
+    learner.policy_update = count_policy_update
+    learner.train(run=make_run(iterations=10, checkpoint_every=100))
+
+    assert learner.sim_steps == 10 * env.num_envs
+    assert wm_calls == policy_calls == 1
+
+
 def _joint_spec():
     return {
         "policy": {"name": "joint", "version": 1, "config": {"dim": 8, "heads": 2, "ff_dim": 16}}

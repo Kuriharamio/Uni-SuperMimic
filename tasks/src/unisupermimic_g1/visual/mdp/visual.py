@@ -21,13 +21,15 @@ from ..terrain.probe import TerrainProbe
 NUM_JOINTS = 29
 DIRECTION_DIM = 15
 CAMERA_NOISE_DIM = 7
+SENSOR_HISTORY_LENGTH = 5
+SENSOR_LAG = (3, 4)
 SIM_CONTEXT_DIM = 33
 REFERENCE_FRAMES = 10
 REFERENCE_STRIDE = 5
 REFERENCE_FRAME_DIM = 2 * NUM_JOINTS + 3 + 6
 REFERENCE_GOAL_DIM = REFERENCE_FRAMES * REFERENCE_FRAME_DIM
 ANCHOR_FAR_THRESHOLD = 1.0
-TERMINATION_SOFTNESS = 0.02
+TERMINATION_SOFTNESS = 0.05
 
 
 class VisualParkourMdp(MdpBase):
@@ -173,30 +175,67 @@ class VisualParkourMdp(MdpBase):
         return obs
 
     def goal(self, state: FloatingBaseState, aux: Mapping[str, torch.Tensor]) -> torch.Tensor:
-        """Return ``motion reference (670D) || depth and direction (5061D)``.
-
-        RayScan is the only supported depth source. Its raw unit-ray distances
-        are converted for the complete batch before the contiguous vision suffix
-        is selected, preserving the sensor-noise RNG contract. No imagined goal
-        is allowed to synthesize or silently replace a missing RayScan sample;
-        only the explicit external RayCamera renderer may provide imagination rays.
-        """
+        """Return reference and vision goals; render depth only for vision rows."""
         batch = aux["f"].shape[0]
         vision_start = int(round(batch * self.motion_share))
         ray_distance = aux.get("ray_distance")
-        if ray_distance is None:
-            if self.ray_renderer is None:
-                raise RuntimeError(
-                    "VisualParkourMdp.goal requires a real-physics RayScan sample; "
-                    "imagined depth has no configured external RayCamera renderer"
+        depth = state[0].new_zeros(batch, int(getattr(self.depth, "num_pixels")))
+        if vision_start < batch:
+            if ray_distance is None:
+                if self.ray_renderer is None:
+                    raise RuntimeError(
+                        "visual goal rows require a configured external RayCamera renderer"
+                    )
+                lag = torch.randint(
+                    SENSOR_LAG[0],
+                    SENSOR_LAG[1] + 1,
+                    (batch - vision_start,),
+                    device=aux["f"].device,
                 )
-            ray_distance = self.ray_renderer(state, aux["terrain_id"])
-        depth = self.depth.process(ray_distance, aux["camera_noise"])
-        vision_depth = depth[vision_start:]
-        depth = vision_depth.new_zeros(batch, int(getattr(self.depth, "num_pixels")))
-        depth[vision_start:] = vision_depth
+                vision_state = self._delayed_sensor_state(aux, vision_start, lag)
+                env_ids = torch.arange(vision_start, batch, device=aux["f"].device)
+                vision_distance = self.ray_renderer(
+                    vision_state,
+                    aux["terrain_id"][vision_start:],
+                    env_ids=env_ids,
+                )
+            else:
+                vision_distance = ray_distance[vision_start:]
+            vision_depth = self.depth.process_suffix(
+                vision_distance,
+                aux["camera_noise"],
+                start=vision_start,
+            )
+            depth[vision_start:] = vision_depth
         direction = self.directions.to(depth.device)[aux["f"]]
         return torch.cat((self._reference_goal(state, aux["f"]), depth, direction), -1)
+
+    def _delayed_sensor_state(
+        self, aux: Mapping[str, torch.Tensor], start: int, lag: torch.Tensor
+    ) -> FloatingBaseState:
+        """Select one historical camera pose per vision row using the live lag range."""
+        history = aux["sensor_aux_history"]
+        joint_history = aux["sensor_joint_history"]
+        rows = torch.arange(start, aux["f"].shape[0], device=history.device)
+        expected = (aux["f"].shape[0], SENSOR_HISTORY_LENGTH)
+        if history.shape[:2] != expected or history.shape[-1] != 7:
+            raise ValueError("sensor_aux_history must have shape (B, 5, 7)")
+        if joint_history.shape[:2] != expected or joint_history.shape[-1] != NUM_JOINTS:
+            raise ValueError("sensor_joint_history must have shape (B, 5, 29)")
+        if lag.shape != (rows.shape[0],) or lag.dtype not in (torch.int32, torch.int64):
+            raise ValueError("sensor lag must contain one integer per vision row")
+        index = SENSOR_HISTORY_LENGTH - 1 - lag
+        seen_aux = history[rows, index]
+        seen_joints = joint_history[rows, index]
+        zeros3 = seen_aux.new_zeros(seen_aux.shape[0], 3)
+        return (
+            seen_aux[:, :3],
+            quat_to_mat(seen_aux[:, 3:7]),
+            zeros3,
+            zeros3,
+            seen_joints,
+            torch.zeros_like(seen_joints),
+        )
 
     def _reference_goal(self, state: FloatingBaseState, frames: torch.Tensor) -> torch.Tensor:
         """Build the official stride-5 reference window in the current robot root frame."""

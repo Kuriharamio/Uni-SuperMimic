@@ -6,6 +6,7 @@ from unisupermimic_g1.visual.perception.ray_camera import (
     RayCameraDepth,
     RayCameraDepthConfig,
     apply_mount_noise,
+    max_ray_distance,
 )
 
 
@@ -48,6 +49,34 @@ def test_ray_camera_rejects_invalid_ray_shape():
     camera = _camera()
     with pytest.raises(ValueError, match="raw RayScan distance"):
         camera.process(torch.ones(1, 2))
+
+
+def test_ray_camera_suffix_processes_only_vision_rows():
+    camera = _camera()
+    raw = torch.tensor([[1.0, 2.0, 3.0], [3.0, 2.0, 1.0]])
+    noise = torch.zeros(5, 7)
+
+    suffix = camera.process_suffix(raw, noise, start=3)
+    expected = camera.process(raw, noise[3:])
+
+    torch.testing.assert_close(suffix, expected)
+
+
+def test_ray_limit_covers_far_plane_at_every_pixel_angle():
+    assert max_ray_distance(58, 87, 47.464, 53.465, 43.5, 28.0, 3.0) == pytest.approx(
+        4.373406561448215
+    )
+
+
+def test_depth_noise_suffix_draws_randomness_for_selected_rows_only():
+    camera = _camera(noise=True)
+    depth = torch.ones(2, 1, 3)
+    offsets = torch.zeros(9)
+    torch.manual_seed(14)
+    suffix = camera.noise.forward_suffix(depth, offsets, start=7)
+    torch.manual_seed(14)
+    selected = camera.noise(depth, offsets[7:])
+    torch.testing.assert_close(suffix, selected)
 
 
 def test_mount_noise_translates_and_tilts_unit_rays_in_body_frame():

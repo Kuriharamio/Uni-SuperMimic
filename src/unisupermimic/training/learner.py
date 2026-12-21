@@ -2173,10 +2173,14 @@ class SuperMimicLearner:
         )
         sink.on_status("Warming up...")
         try:
-            # Start training as soon as the buffer holds one observation history, one
-            # world-model window and the configured warm-up steps.
-            required_steps = max(config.warmup_steps, self.mdp.history_length, config.wm_window)
-            if self.buffer.size < required_steps:
+            # Official replay samples boundary-padded policy histories, so its first
+            # update needs a world-model window, not a full history-length prefill.
+            required_steps = max(
+                config.warmup_steps,
+                config.wm_window,
+                0 if config.collect_once_per_iteration else self.mdp.history_length,
+            )
+            if not config.collect_once_per_iteration and self.buffer.size < required_steps:
                 self.collect(required_steps - self.buffer.size)
             percent = self.buffer.size / max(config.buffer_steps, 1) * 100
             sink.on_status(
@@ -2187,6 +2191,13 @@ class SuperMimicLearner:
             train_start = time.time() - self.wall_time
             log_start = time.time()
             step_accumulator = 0.0
+            update_accumulator = 1.0
+            if config.collect_once_per_iteration:
+                # Reconstruct the fractional update credit when resuming at an
+                # iteration boundary, matching the original Ratio schedule.
+                for _ in range(start_iteration):
+                    updates = int(update_accumulator)
+                    update_accumulator += config.utd - updates
             aggregate: dict[str, list[torch.Tensor]] = {key: [] for key in _AGGREGATE_KEYS}
             extra_aggregate: dict[str, list[torch.Tensor]] = {}
             last_metrics: dict[str, float | int] = {}
@@ -2454,11 +2465,21 @@ class SuperMimicLearner:
                 iteration_start = time.time()
                 learning_rate = self.lr_at(iteration)
                 self._set_learning_rates(learning_rate)
-                step_accumulator += 1.0 / config.utd
-                collect_steps = int(step_accumulator)
-                step_accumulator -= collect_steps
+                if config.collect_once_per_iteration:
+                    collect_steps = 1
+                    update_count = int(update_accumulator)
+                    update_accumulator += config.utd - update_count
+                else:
+                    step_accumulator += 1.0 / config.utd
+                    collect_steps = int(step_accumulator)
+                    step_accumulator -= collect_steps
+                    update_count = 1
                 stats_mark = len(self.stats["r"])
                 self.collect(collect_steps)
+                if config.collect_once_per_iteration and self.buffer.size < required_steps:
+                    # The official loop collects every iteration but skips updates
+                    # until replay can supply both policy history and WM windows.
+                    update_count = 0
                 train_phase_start = time.time()
                 wm_loss = torch.zeros((), device=self.device)
                 wm_error = torch.zeros((), device=self.device)
@@ -2468,32 +2489,35 @@ class SuperMimicLearner:
                 # staged copies (see ``stage``). A non-finite batch cannot be masked by a
                 # later finite one, because the flags are only ever cleared.
                 wm_finite = torch.ones(2, dtype=torch.bool, device=self.device)
-                for _ in range(config.wm_batches):
+                for _ in range(config.wm_batches * update_count):
                     wm_loss, wm_error = self.wm_update()
                     wm_finite &= torch.isfinite(torch.stack((wm_loss, wm_error)))
-                policy_updated = iteration >= config.wm_only_iterations
+                policy_updated = update_count > 0 and iteration >= config.wm_only_iterations
                 extra_metrics: dict[str, torch.Tensor] = {}
                 if policy_updated:
-                    (
-                        policy_loss,
-                        value_loss,
-                        imagined_reward,
-                        grad_norm,
-                        survival,
-                    ) = self.policy_update()
-                    for name, value in self._actor_extra_metrics().items():
-                        if name in METRIC_NAMES:
-                            raise ValueError(f"duplicate actor auxiliary metric {name!r}")
-                        extra_metrics[name] = value
-                    for update in self._extra_updates:
-                        for name, value in update().items():
-                            if name in METRIC_NAMES or name in extra_metrics:
-                                raise ValueError(f"duplicate extra-update metric {name!r}")
-                            if not isinstance(value, torch.Tensor) or value.ndim != 0:
-                                raise TypeError(
-                                    f"extra-update metric {name!r} must be a scalar tensor"
-                                )
-                            extra_metrics[name] = value
+                    for _ in range(update_count):
+                        (
+                            policy_loss,
+                            value_loss,
+                            imagined_reward,
+                            grad_norm,
+                            survival,
+                        ) = self.policy_update()
+                        current_extra_metrics: dict[str, torch.Tensor] = {}
+                        for name, value in self._actor_extra_metrics().items():
+                            if name in METRIC_NAMES or name in current_extra_metrics:
+                                raise ValueError(f"duplicate actor auxiliary metric {name!r}")
+                            current_extra_metrics[name] = value
+                        for update in self._extra_updates:
+                            for name, value in update().items():
+                                if name in METRIC_NAMES or name in current_extra_metrics:
+                                    raise ValueError(f"duplicate extra-update metric {name!r}")
+                                if not isinstance(value, torch.Tensor) or value.ndim != 0:
+                                    raise TypeError(
+                                        f"extra-update metric {name!r} must be a scalar tensor"
+                                    )
+                                current_extra_metrics[name] = value
+                        extra_metrics = current_extra_metrics
                 else:
                     zero = torch.zeros((), device=self.device)
                     policy_loss = value_loss = imagined_reward = grad_norm = survival = zero

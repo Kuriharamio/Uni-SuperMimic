@@ -107,30 +107,15 @@ class DepthNoise(nn.Module):
         )
 
     def forward_suffix(self, depth: torch.Tensor, offset: torch.Tensor, start: int) -> torch.Tensor:
-        """Noise a selected suffix while consuming the exact full-batch RNG sequence."""
+        """Noise selected rows without drawing random values for motion rows."""
         if depth.ndim != 3 or not 0 <= start <= offset.shape[0]:
             raise ValueError("selected depth needs a valid full-batch suffix")
         batch, (height, width) = offset.shape[0], depth.shape[1:]
         if depth.shape[0] != batch - start:
             raise ValueError("selected depth rows must equal full batch minus start")
-        device = depth.device
-        full_shape = (batch, height, width)
-        chance = torch.rand(full_shape, dtype=depth.dtype, device=device)[start:]
-        row_jitter = torch.randint(-1, 2, full_shape, device=device)[start:]
-        col_jitter = torch.randint(-1, 2, full_shape, device=device)[start:]
-        lattice = torch.randn(batch, 1, *_HOLE_LATTICE, device=device)[start:]
-        pixel_noise = torch.randn(full_shape, dtype=depth.dtype, device=device)[start:]
         if start == batch:
             return depth
-        return self._apply_noise(
-            depth,
-            offset[start:],
-            chance,
-            row_jitter,
-            col_jitter,
-            lattice,
-            pixel_noise,
-        )
+        return self.forward(depth, offset[start:])
 
 
 def FallbackQuantile(value: torch.Tensor, share: float) -> float:
