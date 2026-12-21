@@ -9,9 +9,17 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+import torch
+
 from unisupermimic import RunConfig, SuperMimicConfig, SuperMimicLearner, SuperMimicLogger
 
-from ..config import VisualParkourConfig
+from ..config import (
+    DEFAULT_PARKOUR16_VECTOR_STEPS,
+    VisualParkourConfig,
+    iterations_for_vector_steps,
+    vector_steps_for_iterations,
+    visual_utd,
+)
 from ..models.factory import build_visual_actor
 
 
@@ -25,43 +33,31 @@ def _load_factory(spec: str) -> Callable[..., Any]:
     return cast(Callable[..., Any], factory)
 
 
-def train_visual(
+def build_visual_algorithm(
     env: Any,
-    checkpoint_dir: str | Path,
+    settings: VisualParkourConfig,
     *,
-    iterations: int,
-    seed: int,
-    settings: VisualParkourConfig | None = None,
     wm_batch: int | None = None,
     wm_batches: int | None = None,
     pi_batch: int | None = None,
     horizon: int | None = None,
-    log_backend: str = "tensorboard",
-    log_every: int = 10,
-    checkpoint_every: int = 2000,
-) -> dict[str, float | int | bool]:
-    """Train a visual policy on a constructed SuperMimic environment."""
-    settings = settings or VisualParkourConfig()
-    if log_backend not in {"tensorboard", "none", "no_print"}:
-        raise ValueError("log_backend must be 'tensorboard', 'none' or 'no_print'")
-    mdp = env.supermimic_mdp
-    actor = build_visual_actor(
-        obs_dim=mdp.obs_dim,
-        action_dim=mdp.codec.action_dim,
-        history_length=mdp.history_length,
-        latent_dim=settings.latent_dim,
-        hidden_dims=settings.actor_hidden_dims,
-        latent_bc_weight=settings.latent_bc_weight,
-        feature_dim=settings.depth_feature_dim,
-        no_sync=True,
-    )
+    wm_window: int | None = None,
+) -> tuple[SuperMimicConfig, dict[str, float | int]]:
+    """Build the learner contract and its physical-sample accounting."""
     effective_wm_batch = settings.wm_batch if wm_batch is None else wm_batch
     effective_wm_batches = settings.wm_batches if wm_batches is None else wm_batches
     effective_pi_batch = 4096 if pi_batch is None else pi_batch
     effective_horizon = settings.horizon if horizon is None else horizon
+    effective_wm_window = settings.wm_window if wm_window is None else wm_window
     if min(effective_wm_batch, effective_wm_batches, effective_pi_batch, effective_horizon) <= 0:
         raise ValueError("batch sizes, wm_batches and horizon must be positive")
-    utd = env.num_envs * settings.replay_ratio / (effective_wm_batches * effective_wm_batch * 8)
+    utd = visual_utd(
+        env.num_envs,
+        settings,
+        wm_batch=effective_wm_batch,
+        wm_batches=effective_wm_batches,
+        wm_window=effective_wm_window,
+    )
     algorithm = SuperMimicConfig(
         buffer_steps=settings.buffer_steps,
         utd=utd,
@@ -73,7 +69,7 @@ def train_visual(
         wm_hidden=settings.wm_hidden_dims,
         policy_hidden=settings.actor_hidden_dims,
         critic_hidden=settings.critic_hidden_dims,
-        wm_window=settings.wm_window,
+        wm_window=effective_wm_window,
         wm_batches=effective_wm_batches,
         wm_batch=effective_wm_batch,
         pi_batch=effective_pi_batch,
@@ -97,6 +93,62 @@ def train_visual(
         stats_on_device=True,
         critic_update="graph",
     )
+    accounting = {
+        "num_envs": int(env.num_envs),
+        "wm_batch": effective_wm_batch,
+        "wm_batches": effective_wm_batches,
+        "wm_window": effective_wm_window,
+        "pi_batch": effective_pi_batch,
+        "horizon": effective_horizon,
+        "replay_ratio": settings.replay_ratio,
+        "utd": utd,
+        "vector_steps_per_iteration": 1.0 / utd,
+        "physical_transitions_per_vector_step": int(env.num_envs),
+    }
+    return algorithm, accounting
+
+
+def train_visual(
+    env: Any,
+    checkpoint_dir: str | Path,
+    *,
+    iterations: int,
+    seed: int,
+    settings: VisualParkourConfig | None = None,
+    wm_batch: int | None = None,
+    wm_batches: int | None = None,
+    pi_batch: int | None = None,
+    horizon: int | None = None,
+    wm_window: int | None = None,
+    resume: str | Path | None = None,
+    log_backend: str = "tensorboard",
+    log_every: int = 10,
+    checkpoint_every: int = 2000,
+) -> dict[str, float | int | bool]:
+    """Train a visual policy on a constructed SuperMimic environment."""
+    settings = settings or VisualParkourConfig()
+    if log_backend not in {"tensorboard", "none", "no_print"}:
+        raise ValueError("log_backend must be 'tensorboard', 'none' or 'no_print'")
+    mdp = env.supermimic_mdp
+    actor = build_visual_actor(
+        obs_dim=mdp.obs_dim,
+        action_dim=mdp.codec.action_dim,
+        history_length=mdp.history_length,
+        latent_dim=settings.latent_dim,
+        hidden_dims=settings.actor_hidden_dims,
+        latent_bc_weight=settings.latent_bc_weight,
+        feature_dim=settings.depth_feature_dim,
+        no_sync=True,
+    )
+    algorithm, _ = build_visual_algorithm(
+        env,
+        settings,
+        wm_batch=wm_batch,
+        wm_batches=wm_batches,
+        pi_batch=pi_batch,
+        horizon=horizon,
+        wm_window=wm_window,
+    )
     learner = SuperMimicLearner(env, algorithm, checkpoint_dir, actor=actor, seed=seed)
     sink = SuperMimicLogger(
         env_name="VisualParkour",
@@ -107,6 +159,7 @@ def train_visual(
         tensorboard=log_backend == "tensorboard",
     )
     return learner.train(
+        resume=resume,
         run=RunConfig(
             iterations=iterations,
             log_every=log_every,
@@ -126,7 +179,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--data-root", type=Path, default=None)
     parser.add_argument("--asset-root", type=Path, default=None)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
-    parser.add_argument("--iterations", type=int, default=100_000)
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="full checkpoint to resume before continuing to --iterations",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        help="explicit learner iterations (for a diagnostic or a resumed run)",
+    )
+    parser.add_argument(
+        "--vector-steps",
+        type=int,
+        default=None,
+        help="target collected vector control steps; Parkour16 defaults to its official 90,000-step budget",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--num-envs",
@@ -138,6 +208,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--wm-batches", type=int, default=None)
     parser.add_argument("--pi-batch", type=int, default=None)
     parser.add_argument("--horizon", type=int, default=None)
+    parser.add_argument("--wm-window", type=int, default=None)
     parser.add_argument(
         "--log-backend",
         choices=("tensorboard", "none", "no_print"),
@@ -147,10 +218,26 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--checkpoint-every", type=int, default=2000)
     args = parser.parse_args(argv)
+    if args.iterations is not None and args.vector_steps is not None:
+        parser.error("--iterations and --vector-steps are mutually exclusive")
+    if args.iterations is not None and args.iterations <= 0:
+        parser.error("--iterations must be positive")
+    if args.vector_steps is not None and args.vector_steps <= 0:
+        parser.error("--vector-steps must be positive")
+    resume_iteration = 0
+    if args.resume is not None:
+        if not args.resume.expanduser().is_file():
+            parser.error(f"resume checkpoint does not exist: {args.resume}")
+        payload = torch.load(args.resume.expanduser(), map_location="cpu", weights_only=True)
+        if not isinstance(payload, dict) or not isinstance(payload.get("iteration"), int):
+            parser.error("resume checkpoint has no integer iteration")
+        resume_iteration = int(payload["iteration"])
     args.checkpoint_dir.expanduser().mkdir(parents=True, exist_ok=True)
     if args.env_factory is None:
         if args.dataset is None or args.data_root is None or args.asset_root is None:
-            parser.error("use --dataset with --data-root and --asset-root, or provide --env-factory")
+            parser.error(
+                "use --dataset with --data-root and --asset-root, or provide --env-factory"
+            )
         factory_spec = f"unisupermimic_g1.visual.factories:build_{args.dataset}_ray_env"
         factory_kwargs: dict[str, Any] = {
             "data_root": args.data_root,
@@ -161,6 +248,35 @@ def main(argv: list[str] | None = None) -> None:
         factory_kwargs = {}
     if args.num_envs is not None:
         factory_kwargs["num_envs"] = args.num_envs
+    factory = _load_factory(factory_spec)
+    env = factory(**factory_kwargs)
+    settings = VisualParkourConfig()
+    algorithm, accounting = build_visual_algorithm(
+        env,
+        settings,
+        wm_batch=args.wm_batch,
+        wm_batches=args.wm_batches,
+        pi_batch=args.pi_batch,
+        horizon=args.horizon,
+        wm_window=args.wm_window,
+    )
+    target_vector_steps = args.vector_steps
+    if args.iterations is None:
+        if target_vector_steps is None:
+            if args.dataset != "parkour16":
+                parser.error(
+                    "PHP5 or a custom factory requires explicit --iterations or --vector-steps"
+                )
+            target_vector_steps = DEFAULT_PARKOUR16_VECTOR_STEPS
+        iterations = iterations_for_vector_steps(target_vector_steps, algorithm.utd)
+    else:
+        iterations = args.iterations
+    planned_iterations = iterations - resume_iteration
+    if planned_iterations <= 0:
+        parser.error(
+            f"--iterations={iterations} must be greater than resume iteration {resume_iteration}"
+        )
+    planned_vector_steps = vector_steps_for_iterations(planned_iterations, algorithm.utd)
     run_config = {
         "run": {
             "algo": "visual_parkour",
@@ -170,33 +286,58 @@ def main(argv: list[str] | None = None) -> None:
             "backend": "mjwarp",
         },
         "config": {
-            "data_root": None if args.data_root is None else str(args.data_root.expanduser().resolve()),
-            "asset_root": None if args.asset_root is None else str(args.asset_root.expanduser().resolve()),
-            "num_envs": args.num_envs,
-            "wm_batch": args.wm_batch,
-            "wm_batches": args.wm_batches,
-            "pi_batch": args.pi_batch,
-            "horizon": args.horizon,
-            "iterations": args.iterations,
+            "data_root": None
+            if args.data_root is None
+            else str(args.data_root.expanduser().resolve()),
+            "asset_root": None
+            if args.asset_root is None
+            else str(args.asset_root.expanduser().resolve()),
+            "requested_num_envs": args.num_envs,
+            "num_envs": accounting["num_envs"],
+            "wm_batch": accounting["wm_batch"],
+            "wm_batches": accounting["wm_batches"],
+            "wm_window": accounting["wm_window"],
+            "pi_batch": accounting["pi_batch"],
+            "horizon": accounting["horizon"],
+            "replay_ratio": accounting["replay_ratio"],
+            "utd": accounting["utd"],
+            "start_iteration": resume_iteration,
+            "iterations": iterations,
+            "planned_iterations": planned_iterations,
+            "target_vector_steps": target_vector_steps,
+            "planned_vector_steps": planned_vector_steps,
+            "physical_transitions": planned_vector_steps * int(accounting["num_envs"]),
+            "wm_updates": planned_iterations * int(accounting["wm_batches"]),
+            "wm_transition_samples": (
+                planned_iterations
+                * int(accounting["wm_batches"])
+                * int(accounting["wm_batch"])
+                * int(accounting["wm_window"])
+            ),
+            "policy_updates": planned_iterations,
+            "imagined_transitions": planned_iterations
+            * int(accounting["pi_batch"])
+            * int(accounting["horizon"]),
             "log_every": args.log_every,
             "checkpoint_every": args.checkpoint_every,
+            "resume": None if args.resume is None else str(args.resume.expanduser().resolve()),
             "log_backend": args.log_backend,
         },
     }
     (args.checkpoint_dir.expanduser() / "run_config.json").write_text(
         json.dumps(run_config, indent=2) + "\n", encoding="utf-8"
     )
-    factory = _load_factory(factory_spec)
-    env = factory(**factory_kwargs)
     summary = train_visual(
         env,
         args.checkpoint_dir,
-        iterations=args.iterations,
+        iterations=iterations,
         seed=args.seed,
         wm_batch=args.wm_batch,
         wm_batches=args.wm_batches,
         pi_batch=args.pi_batch,
         horizon=args.horizon,
+        wm_window=args.wm_window,
+        resume=args.resume,
         log_backend=args.log_backend,
         log_every=args.log_every,
         checkpoint_every=args.checkpoint_every,

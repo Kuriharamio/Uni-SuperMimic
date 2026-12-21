@@ -21,6 +21,7 @@ from unilab.base.entity import EntityCfg
 from unilab.base.reset_selection import ResetSelection
 from unilab.base.reset_selectors import resolve_reset_env_ids
 from unilab.envs.manager_based_rl_env import ManagerBasedRlEnvCfg
+from unilab.envs.mdp import RayScan
 from unisim.backend.base import SimBackend
 from unisim.backend.mujoco.backend import MuJoCoBackend
 
@@ -36,7 +37,11 @@ from .codec import GenCoordCodec
 from .data.terrain_motion import BOX_POOL_SIZE, TerrainMotionCommand, TerrainMotionDataset
 from .mdp.visual import CAMERA_NOISE_DIM, VisualParkourMdp
 from .perception.depth_noise import DepthNoiseConfig
-from .perception.ray_camera import RayCameraDepth, RayCameraDepthConfig
+from .perception.ray_camera import (
+    RayCameraDepth,
+    RayCameraDepthConfig,
+    apply_mount_noise,
+)
 from .perception.sensing import SensorHistory
 from .terrain.probe import TerrainProbe
 from .terrain.unilab import UniLabTerrainBoxWriter, box_entity_configs, box_name, mocap_entity_xml
@@ -286,7 +291,12 @@ class VisualParkourCommand(SuperMimicCommand):
         result = super().reset(env_ids, publish_metrics=publish_metrics)
         self.ray_distance = None
         if rows.numel():
-            variants = _sample_terrain_variants(self._terrain_train_variants, self.num_envs)
+            if self.eval_mode:
+                # Official evaluation is fixed to held-out variant 8. Avoid
+                # random 8/9 retries so the rollout and RNG contract are exact.
+                variants = self._terrain_train_variants[0].expand(self.num_envs).clone()
+            else:
+                variants = _sample_terrain_variants(self._terrain_train_variants, self.num_envs)
             if fixed_shape:
                 self.terrain_command.reset_masked(self.f, variants, mask)
             else:
@@ -586,6 +596,67 @@ _RAY_PATTERN: Any | None = None
 _RAY_TERMS: dict[int, Any] = {}
 
 
+class _RayCameraRayScan(RayScan):
+    """RayScan term with the reference episode-fixed mount perturbation."""
+
+    def __init__(self, cfg: Any, env: Any, command: Any | None):
+        super().__init__(cfg, env)
+        self._visual_command = command
+
+    def _refresh_full_pose(self, read_plan: Any) -> Any:
+        """Render the camera from the independently sampled delayed sensor pose."""
+        pose = super()._refresh_full_pose(read_plan)
+        command = self._visual_command
+        if command is None:
+            raise RuntimeError("RayCamera command is not bound during a physics trace")
+        if command.sensor_history.lag == (0, 0):
+            return pose
+        body_pose = command.ray_renderer.body_pose
+        aux_state = command.sensor_aux
+        robot_pos, robot_quat = body_pose(aux_state, command.sensor_joint)
+        pos_w = pose.pos_w.clone()
+        quat_w = pose.quat_w.clone()
+        scene_index = {name: index for index, name in enumerate(self._pose_body_names)}
+        for body_index, body_name in enumerate(body_pose.body_names):
+            candidates = (body_name, f"robot/{body_name}")
+            target = next((scene_index[name] for name in candidates if name in scene_index), None)
+            if target is None:
+                raise KeyError(f"RayScan scene has no delayed robot body {body_name!r}")
+            pos_w[:, target] = robot_pos[..., body_index, :]
+            quat_w[:, target] = robot_quat[..., body_index, :]
+        from unisim.perception.descriptors import PoseTensorView
+
+        return PoseTensorView(self._pose_body_names, pos_w, quat_w)
+
+    def _refresh_attachment_rays(self, pose: Any) -> None:
+        super()._refresh_attachment_rays(pose)
+        command = self._visual_command
+        if command is None:
+            raise RuntimeError("RayCamera command is not bound during a physics trace")
+        if not command.cfg.camera_noise:
+            return
+        if self.ray_pattern.alignment != "body" or self.ray_pattern.attachment_site_name:
+            raise NotImplementedError(
+                "visual RayCamera mount noise requires body-aligned attachment without a site"
+            )
+        attachment_index = self._attachment_body_index
+        origins = self._ray_origins
+        directions = self._local_directions
+        if attachment_index is None or origins is None or directions is None:
+            raise RuntimeError("RayCamera attachment rays are not bound")
+        body_rotation = quat_to_mat(pose.quat_w[:, attachment_index])
+        noisy_origins, noisy_directions = apply_mount_noise(
+            origins,
+            directions,
+            body_rotation,
+            command.camera_noise,
+            command.depth_camera.config.noise,
+            command.depth_camera.mount_tilt,
+        )
+        origins.copy_(noisy_origins)
+        self._ray_directions.copy_(noisy_directions)
+
+
 class RayCameraExternalRenderer:
     """Trace predicted G1 and parkour poses through the bound RayScan caster."""
 
@@ -722,21 +793,23 @@ class RayCameraExternalRenderer:
 
 def visual_ray_scan(env: Any) -> torch.Tensor:
     """Run the real-physics RayScan and publish raw unit-ray distance."""
-    from unilab.envs.mdp import RayScan
     from unilab.managers.manager_base import ManagerTermBaseCfg
 
     if _RAY_PATTERN is None:
         raise RuntimeError("RayCamera pattern is not configured")
+    command = getattr(env, "visual_command", None)
     key = id(env)
     term = _RAY_TERMS.get(key)
     if term is None:
-        term = RayScan(ManagerTermBaseCfg(func=RayScan, params={"ray_pattern": _RAY_PATTERN}), env)
+        cfg = ManagerTermBaseCfg(func=_RayCameraRayScan, params={"ray_pattern": _RAY_PATTERN})
+        term = _RayCameraRayScan(cfg, env, command)
         _RAY_TERMS[key] = term
     read_plan = getattr(env.scene, "read_plan", None)
-    if read_plan is None or not read_plan.ready:
+    if command is None or read_plan is None or not read_plan.ready:
         return torch.zeros(
             (env.num_envs, _RAY_PATTERN.pattern.ray_count), dtype=torch.float32, device=env.device
         )
+    term._visual_command = command
     if not term._bound:
         term.bind_read_phase()
     value = term(env)

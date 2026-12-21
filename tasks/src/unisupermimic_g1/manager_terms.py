@@ -1174,9 +1174,8 @@ def supermimic_reward(env: ManagerBasedRlEnv, command_name: str = "motion") -> t
 
 def supermimic_termination(env: ManagerBasedRlEnv, command_name: str = "motion") -> torch.Tensor:
     command = _command(env, command_name)
-    # Exam worlds keep the hard termination (a fallen exam robot ends that
-    # clip's rollout, matching BlinkMimic2); only the wall-clock timeout is
-    # lifted for them so long clips run to their end.
+    if bool(getattr(command, "eval_mode", False)):
+        return torch.zeros_like(command.f, dtype=torch.bool)
     return command.mdp.termination(command.state(), MDP.aux(command.f + 1))
 
 

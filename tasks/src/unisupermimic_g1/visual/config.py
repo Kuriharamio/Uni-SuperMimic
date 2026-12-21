@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+DEFAULT_PARKOUR16_VECTOR_STEPS = 90_000
+
 
 @dataclass(frozen=True)
 class VisualParkourConfig:
@@ -44,4 +46,67 @@ class VisualParkourConfig:
             raise ValueError("latent_bc_weight must be non-negative")
 
 
-__all__ = ["VisualParkourConfig"]
+def visual_utd(
+    num_envs: int,
+    settings: VisualParkourConfig,
+    *,
+    wm_batch: int | None = None,
+    wm_batches: int | None = None,
+    wm_window: int | None = None,
+) -> float:
+    """Return the transition-level UTD for the effective visual workload.
+
+    ``wm_window`` counts predicted transitions, not sampled state frames.  The
+    learner samples ``wm_batches * wm_batch`` windows and scores every one of
+    their ``wm_window`` transitions per iteration, so the denominator must use
+    the same quantity when converting the requested replay ratio to collection
+    steps.
+    """
+    effective_batch = settings.wm_batch if wm_batch is None else wm_batch
+    effective_batches = settings.wm_batches if wm_batches is None else wm_batches
+    effective_window = settings.wm_window if wm_window is None else wm_window
+    if isinstance(num_envs, bool) or num_envs <= 0:
+        raise ValueError("num_envs must be a positive integer")
+    if min(effective_batch, effective_batches, effective_window) <= 0:
+        raise ValueError("wm_batch, wm_batches and wm_window must be positive")
+    if settings.replay_ratio <= 0.0:
+        raise ValueError("replay_ratio must be positive")
+    return (
+        num_envs * settings.replay_ratio / (effective_batches * effective_batch * effective_window)
+    )
+
+
+def vector_steps_for_iterations(iterations: int, utd: float) -> int:
+    """Match learner fractional collection accumulation for a run length."""
+    if isinstance(iterations, bool) or iterations < 0:
+        raise ValueError("iterations must be a non-negative integer")
+    if utd <= 0.0:
+        raise ValueError("utd must be positive")
+    # The learner adds 1 / utd each iteration and collects its integer part.
+    # A small tolerance avoids losing an exact integer to binary rounding.
+    import math
+
+    return math.floor(iterations / utd + 1.0e-9)
+
+
+def iterations_for_vector_steps(vector_steps: int, utd: float) -> int:
+    """Return the smallest iteration count collecting at least ``vector_steps``."""
+    if isinstance(vector_steps, bool) or vector_steps <= 0:
+        raise ValueError("vector_steps must be a positive integer")
+    if utd <= 0.0:
+        raise ValueError("utd must be positive")
+    import math
+
+    iterations = max(1, math.ceil(vector_steps * utd))
+    while vector_steps_for_iterations(iterations, utd) < vector_steps:
+        iterations += 1
+    return iterations
+
+
+__all__ = [
+    "DEFAULT_PARKOUR16_VECTOR_STEPS",
+    "VisualParkourConfig",
+    "iterations_for_vector_steps",
+    "vector_steps_for_iterations",
+    "visual_utd",
+]

@@ -592,6 +592,8 @@ def test_exam_rows_terminate_but_ignore_the_episode_cap() -> None:
     command.exam_mask = torch.zeros(2, dtype=torch.bool)
     assert supermimic_termination(env).tolist() == [True, True]
     assert supermimic_timeout(env).tolist() == [True, True]
+    command.eval_mode = True
+    assert supermimic_termination(env).tolist() == [False, False]
 
 
 def test_exam_worlds_activate_and_round_robin_clip_starts() -> None:

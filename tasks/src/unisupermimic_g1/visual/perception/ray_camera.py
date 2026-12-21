@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 
+from unisupermimic.contracts.geometry import matvec, quat_to_mat
+
 from .depth_noise import DepthNoise, DepthNoiseConfig, image_offset
 
 
@@ -25,6 +27,55 @@ class RayCameraDepthConfig:
             raise ValueError("RayCamera image dimensions must be positive")
         if not 0.0 <= self.near < self.far:
             raise ValueError("RayCamera requires 0 <= near < far")
+
+
+def apply_mount_noise(
+    ray_origins: torch.Tensor,
+    local_directions: torch.Tensor,
+    body_rotation: torch.Tensor,
+    episode_noise: torch.Tensor,
+    config: DepthNoiseConfig,
+    mount_tilt: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply the reference episode-fixed camera translation and XYZ tilt.
+
+    ``ray_origins`` are the already transformed nominal world origins from
+    ``RayScan``.  The returned rays remain unit length and use the same body
+    frame as the configured camera pattern, so the caller can pass them back to
+    the RayCamera caster without an analytic-depth fallback.
+    """
+    if ray_origins.ndim != 3 or ray_origins.shape[-1] != 3:
+        raise ValueError("ray_origins must have shape (B, pixels, 3)")
+    if local_directions.ndim != 2 or local_directions.shape[-1] != 3:
+        raise ValueError("local_directions must have shape (pixels, 3)")
+    if body_rotation.shape != (ray_origins.shape[0], 3, 3):
+        raise ValueError("body_rotation must have shape (B, 3, 3)")
+    if episode_noise.shape != (ray_origins.shape[0], 7):
+        raise ValueError("episode_noise must have shape (B, 7)")
+    if config.mount_shift == 0.0 and not any(config.mount_tilt):
+        return ray_origins, torch.einsum("bij,rj->bri", body_rotation, local_directions)
+
+    shift = episode_noise[:, :3] * config.mount_shift
+    origins = ray_origins + matvec(body_rotation, shift).unsqueeze(1)
+    if mount_tilt is None:
+        mount_tilt = ray_origins.new_tensor(config.mount_tilt)
+    tilt = episode_noise[:, 3:6] * mount_tilt
+    half = tilt * 0.5
+    cx, cy, cz = half.cos().unbind(-1)
+    sx, sy, sz = half.sin().unbind(-1)
+    quat = torch.stack(
+        (
+            cx * cy * cz + sx * sy * sz,
+            sx * cy * cz - cx * sy * sz,
+            cx * sy * cz + sx * cy * sz,
+            cx * cy * sz - sx * sy * cz,
+        ),
+        -1,
+    )
+    local_rotation = quat_to_mat(quat)
+    local_directions = torch.einsum("bij,rj->bri", local_rotation, local_directions)
+    directions = torch.einsum("bij,brj->bri", body_rotation, local_directions)
+    return origins, directions
 
 
 class RayCameraDepth(nn.Module):
@@ -57,6 +108,15 @@ class RayCameraDepth(nn.Module):
             raise ValueError("all RayCamera rays must point into the optical hemisphere")
         self.num_pixels = self.config.height * self.config.width
         self.register_buffer("ray_cos", ray_cos, persistent=False)
+        self.register_buffer(
+            "mount_tilt",
+            torch.tensor(
+                self.config.noise.mount_tilt,
+                dtype=ray_directions.dtype,
+                device=ray_directions.device,
+            ),
+            persistent=False,
+        )
         self.noise = (
             DepthNoise(self.config.noise, self.config.far, (self.config.height, self.config.width))
             if self.config.noise.enabled
@@ -93,4 +153,4 @@ class RayCameraDepth(nn.Module):
         return self.process(raw_distance, episode_noise)
 
 
-__all__ = ["RayCameraDepth", "RayCameraDepthConfig"]
+__all__ = ["RayCameraDepth", "RayCameraDepthConfig", "apply_mount_noise"]
