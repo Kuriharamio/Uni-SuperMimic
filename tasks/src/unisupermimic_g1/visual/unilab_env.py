@@ -1022,7 +1022,11 @@ def build_visual_env_from_config(
     from unilab.base.process_device import apply_collector_tensor_device_override
     from unilab.training.tensor_runtime import select_collector_tensor_device
 
-    from unisupermimic_g1.asset_paths import resolve_visual_mjcf_path, resolve_visual_scene_path
+    from unisupermimic_g1.asset_paths import (
+        missing_mjcf_mesh_files,
+        resolve_visual_mjcf_path,
+        resolve_visual_scene_path,
+    )
 
     backend = backend or str(cfg.training.sim_backend)
     register_visual_env_task(backend)
@@ -1045,6 +1049,13 @@ def build_visual_env_from_config(
 
     scene_xml = Path(resolve_visual_scene_path(str(cfg.env.scene.model_file))).resolve()
     mjcf_path = Path(resolve_visual_mjcf_path(str(motion.get("mjcf_path", "")))).resolve()
+    missing_meshes = missing_mjcf_mesh_files(mjcf_path)
+    if missing_meshes:
+        raise FileNotFoundError(
+            "visual G1 MJCF is missing mesh files: "
+            + ", ".join(str(path) for path in missing_meshes)
+            + "; run `uv run unisupermimic-prepare robot`"
+        )
     terrain_dir = Path(resolve_data_path(motion.get("terrain_dir", "")))
     motion_library = Path(resolve_data_path(motion_files[0]))
     if backend == "mjwarp":

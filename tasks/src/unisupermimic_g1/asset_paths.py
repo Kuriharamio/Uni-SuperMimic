@@ -1,5 +1,6 @@
 """Locate the G1 models shipped inside the application package."""
 
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parent
@@ -37,3 +38,18 @@ def resolve_visual_scene_path(value: str) -> str:
 def resolve_visual_mjcf_path(value: str) -> str:
     """Resolve the packaged visual robot when a config carries its checkout path."""
     return _resolve_default(value, DEFAULT_PARKOUR_MODEL)
+
+
+def missing_mjcf_mesh_files(value: str | Path) -> tuple[Path, ...]:
+    """Return mesh files referenced by an MJCF that do not exist on disk."""
+    model_path = Path(value).expanduser().resolve()
+    root = ET.parse(model_path).getroot()
+    compiler = root.find("compiler")
+    mesh_dir = Path(compiler.get("meshdir", ".")) if compiler is not None else Path(".")
+    if not mesh_dir.is_absolute():
+        mesh_dir = model_path.parent / mesh_dir
+    return tuple(
+        mesh_dir / mesh.get("file", "")
+        for mesh in root.findall("./asset/mesh")
+        if not (mesh_dir / mesh.get("file", "")).is_file()
+    )

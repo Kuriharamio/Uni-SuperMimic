@@ -22,6 +22,7 @@ from unisupermimic_g1.asset_paths import (
     DEFAULT_PARKOUR_MODEL,
     DEFAULT_PARKOUR_SCENE,
     G1_MODEL_DIR,
+    missing_mjcf_mesh_files,
     resolve_visual_mjcf_path,
     resolve_visual_scene_path,
 )
@@ -124,6 +125,33 @@ def test_visual_packaged_mjcf_resolves_shared_meshes_and_all_obstacle_slots():
         assert model.geom_contype[geom_id] == 2
         assert model.geom_conaffinity[geom_id] == 0
     assert G1_MODEL_DIR == DEFAULT_PARKOUR_MODEL.parent
+
+
+def test_missing_mjcf_mesh_files_resolves_meshdir_from_model_location(tmp_path):
+    model = tmp_path / "robot.xml"
+    model.write_text(
+        '<mujoco><compiler meshdir="meshes"/><asset><mesh file="robot.stl"/></asset></mujoco>',
+        encoding="utf-8",
+    )
+    mesh = tmp_path / "meshes" / "robot.stl"
+    assert missing_mjcf_mesh_files(model) == (mesh,)
+    mesh.parent.mkdir()
+    mesh.touch()
+    assert missing_mjcf_mesh_files(model) == ()
+
+
+def test_prepare_robot_assets_reports_non_directory_mesh_path(tmp_path, monkeypatch):
+    import unisupermimic_g1.prepare as prepare
+
+    mesh_path = tmp_path / "assets"
+    mesh_path.write_text("blocking file", encoding="utf-8")
+    monkeypatch.setattr(
+        prepare,
+        "_load_robot_preparer",
+        lambda: SimpleNamespace(MESH_DIR=mesh_path),
+    )
+    with pytest.raises(NotADirectoryError, match="exists but is not a directory"):
+        prepare.prepare_robot_assets()
 
 
 @pytest.mark.parametrize("dataset", ["php5", "parkour16"])

@@ -10,7 +10,6 @@ import os
 import pickle
 import tarfile
 import tempfile
-import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -19,6 +18,7 @@ from .asset_paths import (
     DEFAULT_PARKOUR_SCENE,
     DEFAULT_SCENE,
     G1_MODEL_DIR,
+    missing_mjcf_mesh_files,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -61,6 +61,23 @@ def _load_robot_preparer():
     return module
 
 
+def _ensure_directory(path: Path) -> None:
+    if (path.exists() or path.is_symlink()) and not path.is_dir():
+        raise NotADirectoryError(
+            f"G1 preparation path exists but is not a directory: {path}; "
+            "move or remove that conflicting file, then rerun unisupermimic-prepare"
+        )
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except FileExistsError as error:
+        if not path.is_dir():
+            raise NotADirectoryError(
+                f"G1 preparation path exists but is not a directory: {path}; "
+                "move or remove that conflicting file, then rerun unisupermimic-prepare"
+            ) from error
+        raise
+
+
 def prepare_visual_robot_assets() -> tuple[Path, Path]:
     """Materialize portable visual MJCF files using the shared packaged meshes."""
     import mujoco
@@ -68,43 +85,39 @@ def prepare_visual_robot_assets() -> tuple[Path, Path]:
     from .visual.assets import prepare_parkour_g1_asset, prepare_parkour_scene
     from .visual.terrain.unilab import materialize_scene_xml
 
-    if DEFAULT_PARKOUR_MODEL.is_file() and DEFAULT_PARKOUR_SCENE.is_file():
-        model = mujoco.MjModel.from_xml_path(str(DEFAULT_PARKOUR_SCENE))
-        for slot in range(16):
-            name = f"parkour_box_{slot:02d}"
-            body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
-            geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
-            if body_id < 0 or model.body_mocapid[body_id] < 0 or geom_id < 0:
-                raise ValueError(f"visual scene has no mocap obstacle slot {name}")
-            if model.geom_contype[geom_id] != 2 or model.geom_conaffinity[geom_id] != 0:
-                raise ValueError(f"visual obstacle slot {name} has invalid collision settings")
-        return DEFAULT_PARKOUR_MODEL, DEFAULT_PARKOUR_SCENE
+    if not (DEFAULT_PARKOUR_MODEL.is_file() and DEFAULT_PARKOUR_SCENE.is_file()):
+        with importlib.resources.as_file(
+            importlib.resources.files("unilab.assets.robots.g1").joinpath("g1_sphere_hand.xml")
+        ) as source:
+            prepare_parkour_g1_asset(
+                source,
+                DEFAULT_PARKOUR_MODEL,
+                mesh_dir=G1_MODEL_DIR / "assets",
+                meshdir="assets",
+                overwrite=True,
+            )
+        bare_scene = G1_MODEL_DIR / ".scene_parkour_g1_base.xml"
+        try:
+            prepare_parkour_scene(
+                DEFAULT_SCENE,
+                DEFAULT_PARKOUR_MODEL,
+                bare_scene,
+                overwrite=True,
+            )
+            materialize_scene_xml(bare_scene, DEFAULT_PARKOUR_SCENE, overwrite=True)
+        finally:
+            bare_scene.unlink(missing_ok=True)
 
-    with importlib.resources.as_file(
-        importlib.resources.files("unilab.assets.robots.g1").joinpath("g1_sphere_hand.xml")
-    ) as source:
-        prepare_parkour_g1_asset(
-            source,
-            DEFAULT_PARKOUR_MODEL,
-            mesh_dir=G1_MODEL_DIR / "assets",
-            meshdir="assets",
-            overwrite=True,
+    missing_meshes = missing_mjcf_mesh_files(DEFAULT_PARKOUR_MODEL)
+    if missing_meshes:
+        raise FileNotFoundError(
+            "visual G1 MJCF is missing mesh files: "
+            + ", ".join(str(path) for path in missing_meshes)
         )
-    bare_scene = G1_MODEL_DIR / ".scene_parkour_g1_base.xml"
-    try:
-        prepare_parkour_scene(
-            DEFAULT_SCENE,
-            DEFAULT_PARKOUR_MODEL,
-            bare_scene,
-            overwrite=True,
-        )
-        materialize_scene_xml(bare_scene, DEFAULT_PARKOUR_SCENE, overwrite=True)
-    finally:
-        bare_scene.unlink(missing_ok=True)
 
     model = mujoco.MjModel.from_xml_path(str(DEFAULT_PARKOUR_SCENE))
-    expected = tuple(f"parkour_box_{slot:02d}" for slot in range(16))
-    for name in expected:
+    for slot in range(16):
+        name = f"parkour_box_{slot:02d}"
         body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
         geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
         if body_id < 0 or model.body_mocapid[body_id] < 0 or geom_id < 0:
@@ -116,6 +129,10 @@ def prepare_visual_robot_assets() -> tuple[Path, Path]:
 
 def prepare_robot_assets(*, include_lafan1: bool = False) -> None:
     module = _load_robot_preparer()
+    _ensure_directory(module.MESH_DIR)
+    _ensure_directory(module.URDF_PATH.parent)
+    if include_lafan1:
+        _ensure_directory(module.MOTION_DIR)
     expected_meshes = (
         module.required_mesh_names(module.URDF_PATH) if module.URDF_PATH.is_file() else []
     )
