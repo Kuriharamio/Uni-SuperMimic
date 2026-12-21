@@ -196,7 +196,7 @@ mesh、URDF、动作文件、日志、checkpoint 和生成的数据集目录均�
 
 ### PHP5 与 Parkour16
 
-这两个视觉数据集命令会下载官方归档、校验文件大小和 SHA-256、安全解包 train/test 数据、验证 clip 数量与地形 variants，并打包训练/测试动作库。归档名、Google Drive 来源和哈希来自上游[资产清单](https://github.com/SuperVisualMimic/SuperVisualMimic/blob/main/src/supervisualmimic/assets.toml)。
+这两个视觉数据集命令会下载官方归档、校验文件大小和 SHA-256、安全解包 train/test clips、验证 clip 数量与地形 variants，并打包训练/测试动作库。归档名、Google Drive 来源和哈希来自上游[资产清单](https://github.com/SuperVisualMimic/SuperVisualMimic/blob/main/src/supervisualmimic/assets.toml)。
 
 ```bash
 uv run unisupermimic-prepare dataset php5

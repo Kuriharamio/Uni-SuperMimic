@@ -8,6 +8,7 @@ import importlib.resources
 import importlib.util
 import os
 import pickle
+import shutil
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -241,16 +242,24 @@ def _prepare_php_dataset(name: str, data_root: Path) -> None:
     output_root = dataset_dir / manifest["terrain_dir"]
     for split in ("train", "test"):
         source = raw / split
-        if not source.is_dir() or not list(source.glob("*_motion.npz")):
-            raise ValueError(f"official {name} archive has no motion/terrain pairs in {source}")
+        paired_motions = sorted(source.glob("*_motion.npz")) if source.is_dir() else []
+        preconverted_clips = sorted(source.glob("*.npz")) if source.is_dir() else []
+        if not source.is_dir() or not (paired_motions or preconverted_clips):
+            raise ValueError(f"official {name} archive has no NPZ clips in {source}")
         output = output_root / split
         expected = manifest[split]
         try:
             validate_split(output, expected_clips=expected, expected_variants=10)
         except (FileNotFoundError, ValueError):
+            output.mkdir(parents=True, exist_ok=True)
             for stale_clip in output.glob("*.npz"):
                 stale_clip.unlink()
-            convert_directory(str(source), str(output), name, overwrite=True)
+            if paired_motions:
+                convert_directory(str(source), str(output), name, overwrite=True)
+            else:
+                validate_split(source, expected_clips=expected, expected_variants=10)
+                for clip in preconverted_clips:
+                    shutil.copy2(clip, output / clip.name)
             validate_split(output, expected_clips=expected, expected_variants=10)
         library_name = manifest[f"{split}_library"]
         library = dataset_dir / library_name

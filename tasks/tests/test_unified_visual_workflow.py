@@ -207,6 +207,53 @@ def test_visual_dataset_prepare_verifies_extracts_and_packs_both_splits(
         assert len(files) == 1
 
 
+def test_visual_dataset_prepare_copies_official_combined_motion_terrain_clips(
+    tmp_path, monkeypatch
+):
+    import unisupermimic_g1.prepare as prepare
+
+    monkeypatch.setattr(prepare, "prepare_robot_assets", lambda: None)
+    original = prepare.VISUAL_ARCHIVES["php5"]
+    dataset_dir = tmp_path / "php5"
+    raw = tmp_path / "source" / original["member"]
+    for split in ("train", "test"):
+        split_dir = raw / split
+        split_dir.mkdir(parents=True)
+        np.savez(
+            split_dir / f"{split}_combined.npz",
+            fps=np.array(50.0),
+            root_pos_w=np.zeros((2, 3), dtype=np.float32),
+            root_quat_w=np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (2, 1)),
+            root_lin_vel_w=np.zeros((2, 3), dtype=np.float32),
+            root_ang_vel_w=np.zeros((2, 3), dtype=np.float32),
+            joint_pos=np.zeros((2, 29), dtype=np.float32),
+            joint_vel=np.zeros((2, 29), dtype=np.float32),
+            terrain_boxes=np.zeros((1, 10, 10), dtype=np.float32),
+            vel_cmd=np.zeros((2, 15), dtype=np.float32),
+        )
+    archive = dataset_dir / original["archive"]
+    archive.parent.mkdir(parents=True)
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(raw, arcname=original["member"])
+    manifest = {
+        **original,
+        "size": archive.stat().st_size,
+        "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "train": 1,
+        "test": 1,
+    }
+    monkeypatch.setitem(prepare.VISUAL_ARCHIVES, "php5", manifest)
+
+    _prepare_php_dataset("php5", tmp_path)
+    _prepare_php_dataset("php5", tmp_path)
+
+    for split in ("train", "test"):
+        output = dataset_dir / manifest["terrain_dir"] / split / f"{split}_combined.npz"
+        assert output.is_file()
+    assert (dataset_dir / manifest["train_library"]).is_file()
+    assert (dataset_dir / manifest["test_library"]).is_file()
+
+
 def test_visual_archive_validation_rejects_bad_hash_and_path_traversal(tmp_path):
     payload = tmp_path / "archive.bin"
     payload.write_bytes(b"trusted")

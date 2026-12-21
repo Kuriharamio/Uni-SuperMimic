@@ -202,7 +202,7 @@ Meshes, URDF, motion files, logs, checkpoints, and generated dataset directories
 
 ### PHP5 and Parkour16
 
-These visual datasets download the official archive, verify its size and SHA-256, safely extract train/test pairs, validate clip and terrain-variant counts, and build compact train/test motion libraries. The official archive names, Google Drive sources, and hashes are recorded in the upstream [asset manifest](https://github.com/SuperVisualMimic/SuperVisualMimic/blob/main/src/supervisualmimic/assets.toml).
+These visual datasets download the official archive, verify its size and SHA-256, safely extract train/test clips, validate clip and terrain-variant counts, and build compact train/test motion libraries. The official archive names, Google Drive sources, and hashes are recorded in the upstream [asset manifest](https://github.com/SuperVisualMimic/SuperVisualMimic/blob/main/src/supervisualmimic/assets.toml).
 
 ```bash
 uv run unisupermimic-prepare dataset php5
