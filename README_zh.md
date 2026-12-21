@@ -10,7 +10,7 @@
   <a href="https://pypi.org/project/unilab/"><img src="https://img.shields.io/pypi/v/unilab" alt="UniLab PyPI"></a>
   <a href="#结果"><img src="https://img.shields.io/badge/BONES--SEED-129%2C487%20clips-blue" alt="BONES-SEED：129,487 段动作"></a>
   <a href="#结果"><img src="https://img.shields.io/badge/%E5%8D%95%E5%8D%A1-%E7%BA%A615%20%E5%88%86%E9%92%9F-green" alt="单卡：约 15 分钟"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 许可"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-red" alt="MITNC-1.0 许可"></a>
 </p>
 
 UniSuperMimic 由两部分组成，把 [SuperMimic](https://supermimic.github.io) 带到 **UniLab** 上：
@@ -386,4 +386,4 @@ uv run tools/prepare_supermimic_assets.py --validate-only
 
 ## License
 
-仓库代码以 [Apache-2.0](LICENSE) 发布，版权所有 2026 Motphys。实现参考了 `supermimic_vibed` 中的 SuperMimic 参考代码，BONES-SEED 数据管线改编自 SuperMimic-Reproduced，训练 logger 改编自 UniLab 的日志模块（Apache-2.0）；它们的许可与原始版权声明保留在 `LICENSES/`。Muon 优化器的 Newton-Schulz 正交化与学习率调整沿用 PyTorch（BSD-3-Clause；`LICENSES/BSD-3-PyTorch.txt`）。UniLab 与 UniSim 是独立的上游项目（Apache-2.0）；MuJoCo/mjwarp、MotrixSim 及数据集保留各自的上游许可。本仓库不对这些外部依赖或下载的资产重新授权。
+仓库代码以 [MITNC-1.0](LICENSE)（MIT + NO CLAUDE）发布，版权所有 2026 UniLab Team。实现参考了 `supermimic_vibed` 中的 SuperMimic 参考代码，BONES-SEED 数据管线改编自 SuperMimic-Reproduced，训练 logger 改编自 UniLab 的日志模块（Apache-2.0）；它们的许可与原始版权声明保留在 `LICENSES/`。Muon 优化器的 Newton-Schulz 正交化与学习率调整沿用 PyTorch（BSD-3-Clause；`LICENSES/BSD-3-PyTorch.txt`）。UniLab 与 UniSim 是独立的上游项目（各自保留许可）；MuJoCo/mjwarp、MotrixSim 及数据集保留各自的上游许可。本仓库不对这些外部依赖或下载的资产重新授权。

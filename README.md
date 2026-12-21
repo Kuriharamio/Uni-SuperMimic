@@ -10,7 +10,7 @@
   <a href="https://pypi.org/project/unilab/"><img src="https://img.shields.io/pypi/v/unilab" alt="UniLab PyPI"></a>
   <a href="#results"><img src="https://img.shields.io/badge/BONES--SEED-129%2C487%20clips-blue" alt="BONES-SEED: 129,487 clips"></a>
   <a href="#results"><img src="https://img.shields.io/badge/single%20GPU-%7E15%20min-green" alt="Single GPU: about 15 minutes"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0 License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-red" alt="MITNC-1.0 License"></a>
 </p>
 
 UniSuperMimic brings [SuperMimic](https://supermimic.github.io) to **UniLab** in two parts:
@@ -392,4 +392,4 @@ uv run tools/prepare_supermimic_assets.py --validate-only
 
 ## License
 
-The repository code is released under [Apache-2.0](https://github.com/Motphys/Uni-SuperMimic/blob/main/LICENSE); Copyright 2026 Motphys. The implementation was developed with reference to the SuperMimic reference code in `supermimic_vibed`, the BONES-SEED data pipeline was adapted from SuperMimic-Reproduced, and the training logger is adapted from UniLab's logging (Apache-2.0); their licenses and original copyright notices are preserved in `LICENSES/`. The Newton-Schulz orthogonalization and the learning-rate adjustment of the Muon optimizer follow PyTorch (BSD-3-Clause; `LICENSES/BSD-3-PyTorch.txt`). UniLab and UniSim are separate upstream projects under Apache-2.0; MuJoCo/mjwarp, MotrixSim, and the datasets keep their own licenses. This repository does not relicense those external dependencies or downloaded assets.
+The repository code is released under [MITNC-1.0](LICENSE) (MIT + NO CLAUDE); Copyright 2026 UniLab Team. The implementation was developed with reference to the SuperMimic reference code in `supermimic_vibed`, the BONES-SEED data pipeline was adapted from SuperMimic-Reproduced, and the training logger is adapted from UniLab's logging (Apache-2.0); their licenses and original copyright notices are preserved in `LICENSES/`. The Newton-Schulz orthogonalization and the learning-rate adjustment of the Muon optimizer follow PyTorch (BSD-3-Clause; `LICENSES/BSD-3-PyTorch.txt`). UniLab and UniSim are separate upstream projects with their own licenses; MuJoCo/mjwarp, MotrixSim, and the datasets keep their own licenses. This repository does not relicense those external dependencies or downloaded assets.

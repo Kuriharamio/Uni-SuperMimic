@@ -3,6 +3,13 @@
 UniSuperMimic follows [Semantic Versioning](https://semver.org/). Every user-visible change lands under `Unreleased` with an English entry followed by its Chinese translation; release maintainers rename the section at release time.
 UniSuperMimic 遵循[语义化版本](https://semver.org/)。每项用户可见的变更先记录在 `Unreleased` 下（英文在前、中文在后），发版时由维护者改写为版本号。
 
+## Unreleased
+
+### Changed / 变更
+
+- Relicensed from Apache-2.0 to MITNC-1.0 (MIT + NO CLAUDE; SPDX `LicenseRef-MITNC-1.0`); `LICENSE` now names the copyright holder as Copyright 2026 UniLab Team. The adapted code in `LICENSES/` and its original notices are unchanged.
+  许可证由 Apache-2.0 更换为 MITNC-1.0（MIT + NO CLAUDE；SPDX `LicenseRef-MITNC-1.0`）；`LICENSE` 的版权方改为 Copyright 2026 UniLab Team。`LICENSES/` 中的改编代码许可与原始声明保持不变。
+
 ## 0.2.0 (2026-12-09)
 
 ### Changed / 变更

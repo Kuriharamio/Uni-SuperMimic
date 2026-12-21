@@ -14,7 +14,7 @@ name = "unisupermimic"
 version = "0.1.4"
 description = "SuperMimic as a library: one differentiable world model, trained on any task that provides the contract"
 readme = "README.md"
-license = "Apache-2.0"
+license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE", "LICENSES/*"]
 authors = [{ name = "UniSuperMimic Authors" }]
 requires-python = ">=3.11,<3.14"
