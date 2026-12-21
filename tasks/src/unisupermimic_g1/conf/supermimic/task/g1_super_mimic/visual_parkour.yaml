@@ -12,7 +12,7 @@ algo:
   algo_log_name: visual_parkour
   policy_type: visual_parkour
   num_envs: 4096
-  iterations: 100001
+  iterations: 20001
   buffer_steps: 1000
   utd: 0.4
   collect_once_per_iteration: true

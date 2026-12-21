@@ -20,7 +20,7 @@ authors = [{ name = "UniSuperMimic Authors" }]
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "unisupermimic[tensorboard]",
-    "unilab[mujoco,motrix]==1.7.0",
+    "unilab[mujoco,motrix,ray]==1.7.0",
     "imageio[ffmpeg]>=2.37",
     # Follows UniLab 1.7.0's MuJoCo 4.1 runtime line (mjwarp + mujoco extras).
     "mujoco~=4.1.0",
