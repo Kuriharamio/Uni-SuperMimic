@@ -175,15 +175,37 @@ def train_visual(
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Construct an environment from ``--env-factory`` and start training."""
+    """Train with a built-in PHP5/Parkour16 dataset or a custom environment factory."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--env-factory", default=None, help="optional module:function returning a SuperMimicEnv"
+        "--env-factory",
+        default=None,
+        help="optional custom module:function returning a SuperMimicEnv; omit with --dataset",
     )
-    parser.add_argument("--dataset", choices=("php5", "parkour16"), default=None)
-    parser.add_argument("--data-root", type=Path, default=None)
-    parser.add_argument("--asset-root", type=Path, default=None)
-    parser.add_argument("--checkpoint-dir", type=Path, required=True)
+    parser.add_argument(
+        "--dataset",
+        choices=("php5", "parkour16"),
+        default=None,
+        help="built-in dataset; selects its RayCamera environment when --env-factory is omitted",
+    )
+    parser.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help="parent directory containing the dataset's php5/ or parkour16/ directory",
+    )
+    parser.add_argument(
+        "--asset-root",
+        type=Path,
+        default=None,
+        help="parent directory containing parkour_g1/ assets (used with --dataset)",
+    )
+    parser.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        required=True,
+        help="directory for checkpoints, logs, and resolved run configuration",
+    )
     parser.add_argument(
         "--resume",
         type=Path,
@@ -194,7 +216,7 @@ def main(argv: list[str] | None = None) -> None:
         "--iterations",
         type=int,
         default=None,
-        help="explicit learner iterations (for a diagnostic or a resumed run)",
+        help="target total learner iterations; required for PHP5/custom factories unless --vector-steps is set",
     )
     parser.add_argument(
         "--vector-steps",
