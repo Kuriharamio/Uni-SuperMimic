@@ -893,7 +893,8 @@ class RayCameraExternalRenderer:
                 geom_local_quat=geometry["local_quat"],
                 geom_enabled=geometry["enabled"],
                 geom_mesh_ids=geometry["mesh_ids"],
-            )
+            ),
+            refit=False,
         )
         pose = PoseTensorView(self._scene_names, pos_w, quat_w)
         term._caster.update_pose_tensor(pose)
