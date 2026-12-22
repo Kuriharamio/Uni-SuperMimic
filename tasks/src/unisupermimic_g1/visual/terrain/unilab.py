@@ -167,7 +167,7 @@ class UniLabTerrainBoxWriter:
                     )
                 else:
                     entity.write_mocap_pose_to_sim(
-                        poses[:, slot].detach().cpu().numpy(), env_ids, term_name=self.term_name
+                        poses[:, slot].detach(), env_ids, term_name=self.term_name
                     )
             else:
                 entity.write_root_link_pose_to_sim(poses[:, slot], env_ids)

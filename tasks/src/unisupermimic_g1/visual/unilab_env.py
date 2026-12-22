@@ -15,12 +15,10 @@ from pathlib import Path
 from typing import Any, cast
 
 import torch
-from unilab.base.backend_factory import create_backend, env_backend_kwargs
-from unilab.base.cpu_runtime import apply_cpu_confinement
 from unilab.base.entity import EntityCfg
 from unilab.base.reset_selection import ResetSelection
 from unilab.base.reset_selectors import resolve_reset_env_ids
-from unilab.envs.manager_based_rl_env import ManagerBasedRlEnvCfg
+from unilab.envs.manager_based_rl_env import ManagerBasedRlEnvCfg, make_manager_based_rl_env
 from unilab.envs.mdp import RayScan
 from unisim.backend.base import SimBackend
 from unisim.backend.mujoco.backend import MuJoCoBackend
@@ -475,21 +473,15 @@ def make_visual_env(
         )
         cfg.scene.entities["robot"] = replace(robot_cfg, geom_names=geom_names)
     cfg.validate()
-    apply_cpu_confinement(cfg.cpu_ids)
-    backend = create_backend(
-        backend_type,
-        cfg.scene,
-        num_envs,
-        cfg.sim_dt,
-        body_state_required=True,
-        base_name=robot_cfg.root_body_name,
-        **env_backend_kwargs(cfg),
+    return cast(
+        VisualParkourManagerBasedRlEnv,
+        make_manager_based_rl_env(
+            cfg,
+            num_envs,
+            backend_type=backend_type,
+            env_cls=VisualParkourManagerBasedRlEnv,
+        ),
     )
-    try:
-        return VisualParkourManagerBasedRlEnv(cfg, backend, num_envs)
-    except Exception:
-        backend.cleanup_scene_assets()
-        raise
 
 
 def register_visual_env_task(backend: str = "mjwarp") -> None:
@@ -517,13 +509,11 @@ def _configure_single_model_scene(cfg: Any, scene_xml: Path, mjcf_path: Path) ->
     import mujoco
 
     model = mujoco.MjModel.from_xml_path(str(mjcf_path))
-    body_names = tuple(model.body(index).name for index in range(1, model.nbody))
     collision_geom_names = tuple(
         model.geom(index).name
         for index in range(model.ngeom)
         if model.geom_contype[index] != 0 and model.geom(index).name
     )
-    OmegaConf.update(cfg, "env.scene.entities.robot.body_names", body_names, merge=False)
     OmegaConf.update(cfg, "env.scene.entities.robot.geom_names", collision_geom_names, merge=False)
     for name, entity in box_entity_configs(BOX_POOL_SIZE, composed=False).items():
         OmegaConf.update(
@@ -585,9 +575,8 @@ def _configure_composed_scene(cfg: Any, scene_xml: Path, mjcf_path: Path) -> Non
 
     robot = cfg.env.scene.entities.robot
     model = mujoco.MjModel.from_xml_path(str(mjcf_path))
-    robot_body_names = tuple(model.body(index).name for index in range(1, model.nbody))
     robot_prefix = [str(name) for name in robot.joint_names]
-    body_prefix = list(robot_body_names)
+    body_prefix = [str(name) for name in robot.body_names]
     actuator_prefix = [str(name) for name in robot.actuator_names]
     for key, value in {
         "physical_entity": "robot",
@@ -625,11 +614,22 @@ _RAY_TERMS: dict[int, Any] = {}
 
 
 class _RayCameraRayScan(RayScan):
-    """RayScan term with the reference episode-fixed mount perturbation."""
+    """RayScan caster whose external renderer supplies the full scene pose."""
+
+    reads_full_scene_pose = False
 
     def __init__(self, cfg: Any, env: Any, command: Any | None):
         super().__init__(cfg, env)
         self._visual_command = command
+
+    def _resolve_pose_sources(self, collision: Any) -> dict[str, Any]:
+        """Use the caster layout without binding live per-step scene poses."""
+        del collision
+        return {}
+
+    def _validate_pose_coverage(self, collision: Any) -> None:
+        """The external renderer provides every dynamic pose before tracing."""
+        del collision
 
     def _refresh_full_pose(self, read_plan: Any) -> Any:
         """Render the camera from the independently sampled delayed sensor pose."""
@@ -1007,7 +1007,7 @@ def visual_ray_scan(env: Any) -> torch.Tensor:
     return value
 
 
-setattr(visual_ray_scan, "reads_full_scene_pose", True)
+setattr(visual_ray_scan, "reads_full_scene_pose", False)
 
 
 def build_visual_env_from_hydra(
@@ -1046,9 +1046,8 @@ def build_visual_env_from_hydra(
         OmegaConf.update(cfg, "env.mjwarp_nconmax", 320, merge=False)
         OmegaConf.update(cfg, "env.mjwarp_njmax", 600, merge=False)
     if backend != "mjwarp" or write_geom_sizes:
-        # UniSim's per-env geom_size path is an explicit host fallback and
-        # rejects CUDA-graph capture; keep formal physics correct rather than
-        # silently falling back to fixed geometry.
+        # Dynamic geometry and the external RayCamera path are not currently
+        # supported by the visual autoreset capture route.
         OmegaConf.update(cfg, "env.autoreset_cuda_graph", False, merge=False)
     scene_xml_path, mjcf_path = Path(scene_xml).resolve(), Path(mjcf_path).resolve()
     if scene_mode == "single_model":
@@ -1062,17 +1061,8 @@ def build_visual_env_from_hydra(
     if not ray_camera:
         raise ValueError("RayCamera is the only supported visual depth source")
     if ray_camera:
-        import mujoco
         from unilab.envs.mdp import RayCameraPatternCfg, RayPatternCfg
 
-        if scene_mode == "single_model":
-            tracked_model = mujoco.MjModel.from_xml_path(str(mjcf_path))
-            tracked_bodies = tuple(
-                tracked_model.body(index).name
-                for index in range(1, tracked_model.nbody)
-                if tracked_model.body(index).name
-            )
-            OmegaConf.update(cfg, "env.scene.tracked_body_names", tracked_bodies, merge=False)
         global _RAY_PATTERN
         ray_distance_limit = max_ray_distance(58, 87, 47.464, 53.465, 43.5, 28.0, 3.0)
         _RAY_PATTERN = RayPatternCfg(
@@ -1096,7 +1086,6 @@ def build_visual_env_from_hydra(
             sensor_offset=(0.01, 0.01, 0.44),
             sync_geometry=True,
         )
-        setattr(visual_ray_scan, "ray_pattern", _RAY_PATTERN)
         ray_group = {
             "terms": {
                 "depth": {
@@ -1193,21 +1182,15 @@ def build_visual_env_from_config(
         OmegaConf.update(cfg, "env.mjwarp_nconmax", 320, merge=False)
         OmegaConf.update(cfg, "env.mjwarp_njmax", 600, merge=False)
     if backend != "mjwarp" or bool(motion.get("write_geom_sizes", True)):
+        # Dynamic geometry and the external RayCamera path are not currently
+        # supported by the visual autoreset capture route.
         OmegaConf.update(cfg, "env.autoreset_cuda_graph", False, merge=False)
 
     _configure_single_model_scene(cfg, scene_xml, mjcf_path)
     if not bool(motion.get("ray_camera", True)):
         raise ValueError("RayCamera is the only supported visual depth source")
-    import mujoco
     from unilab.envs.mdp import RayCameraPatternCfg, RayPatternCfg
 
-    tracked_model = mujoco.MjModel.from_xml_path(str(mjcf_path))
-    tracked_bodies = tuple(
-        tracked_model.body(index).name
-        for index in range(1, tracked_model.nbody)
-        if tracked_model.body(index).name
-    )
-    OmegaConf.update(cfg, "env.scene.tracked_body_names", tracked_bodies, merge=False)
     global _RAY_PATTERN
     ray_distance_limit = max_ray_distance(58, 87, 47.464, 53.465, 43.5, 28.0, 3.0)
     _RAY_PATTERN = RayPatternCfg(
@@ -1231,7 +1214,6 @@ def build_visual_env_from_config(
         sensor_offset=(0.01, 0.01, 0.44),
         sync_geometry=True,
     )
-    setattr(visual_ray_scan, "ray_pattern", _RAY_PATTERN)
     ray_group = {
         "terms": {
             "depth": {
