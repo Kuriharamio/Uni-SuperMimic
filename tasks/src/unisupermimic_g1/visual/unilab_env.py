@@ -311,8 +311,8 @@ class VisualParkourCommand(SuperMimicCommand):
             sensor_aux, sensor_joint, episode_noise = self.sensor_history.read()
             if not self.cfg.camera_noise:
                 episode_noise = torch.zeros_like(episode_noise)
-            self.camera_noise.copy_(torch.where(mask[:, None], episode_noise, self.camera_noise))
-            self.sensor_aux.copy_(torch.where(mask[:, None], sensor_aux, self.sensor_aux))
+            torch.where(mask[:, None], episode_noise, self.camera_noise, out=self.camera_noise)
+            torch.where(mask[:, None], sensor_aux, self.sensor_aux, out=self.sensor_aux)
             self.sensor_joint.copy_(torch.where(mask[:, None], sensor_joint, self.sensor_joint))
         return result
 
@@ -336,6 +336,7 @@ class VisualParkourManagerBasedRlEnv(SuperMimicManagerBasedRlEnv):
     """Existing selected-reset environment with visual aux record publication."""
 
     _visual_pre: dict[str, torch.Tensor] | None = None
+    _learner_owns_goal_collection = False
 
     def __init__(self, cfg: ManagerBasedRlEnvCfg, backend: SimBackend, num_envs: int):
         super().__init__(cfg, backend, num_envs)
@@ -393,6 +394,16 @@ class VisualParkourManagerBasedRlEnv(SuperMimicManagerBasedRlEnv):
     @property
     def visual_command(self) -> VisualParkourCommand:
         return cast(VisualParkourCommand, self._supermimic_command)
+
+    def compile_supermimic_manager_heads(self) -> None:
+        """Enable the visual task's compiled reward and termination heads for learner runs."""
+        compile_heads = getattr(self.visual_command.mdp, "compile_manager_heads", None)
+        if callable(compile_heads):
+            compile_heads()
+
+    def configure_supermimic_learner_collection(self) -> None:
+        """Skip manager-only visual rendering; the learner computes the live goal itself."""
+        self._learner_owns_goal_collection = True
 
     def apply_action(self, actions: torch.Tensor, state: Any) -> torch.Tensor:
         command = self.visual_command
@@ -646,11 +657,11 @@ class _RayCameraRayScan(RayScan):
         return PoseTensorView(self._pose_body_names, pos_w, quat_w)
 
     def _refresh_attachment_rays(self, pose: Any) -> None:
-        super()._refresh_attachment_rays(pose)
         command = self._visual_command
         if command is None:
             raise RuntimeError("RayCamera command is not bound during a physics trace")
         if not command.cfg.camera_noise:
+            super()._refresh_attachment_rays(pose)
             return
         if self.ray_pattern.alignment != "body" or self.ray_pattern.attachment_site_name:
             raise NotImplementedError(
@@ -658,20 +669,31 @@ class _RayCameraRayScan(RayScan):
             )
         attachment_index = self._attachment_body_index
         origins = self._ray_origins
-        directions = self._local_directions
-        if attachment_index is None or origins is None or directions is None:
+        ray_directions = self._ray_directions
+        local_origins = self._local_origins
+        local_directions = self._local_directions
+        if (
+            attachment_index is None
+            or origins is None
+            or ray_directions is None
+            or local_origins is None
+            or local_directions is None
+        ):
             raise RuntimeError("RayCamera attachment rays are not bound")
         body_rotation = quat_to_mat(pose.quat_w[:, attachment_index])
+        camera_origin = pose.pos_w[:, attachment_index] + torch.einsum(
+            "bij,j->bi", body_rotation, local_origins[0]
+        )
         noisy_origins, noisy_directions = apply_mount_noise(
-            origins,
-            directions,
+            camera_origin.unsqueeze(1),
+            local_directions,
             body_rotation,
             command.camera_noise,
             command.depth_camera.config.noise,
             command.depth_camera.mount_tilt,
         )
         origins.copy_(noisy_origins)
-        self._ray_directions.copy_(noisy_directions)
+        ray_directions.copy_(noisy_directions)
 
 
 class RayCameraExternalRenderer:
@@ -685,14 +707,23 @@ class RayCameraExternalRenderer:
         self._geometry: Any | None = None
         self._physics_sizes: torch.Tensor | None = None
         self._box_geom_indices: tuple[int, ...] = ()
+        self._box_scene_indices: tuple[int, ...] = ()
+        self._robot_scene_indices: tuple[int, ...] = ()
+        self._scene_names: tuple[str, ...] = ()
+        self._pose_work_pos: torch.Tensor | None = None
+        self._pose_work_quat: torch.Tensor | None = None
 
     def bind(self, term: Any) -> None:
-        """Attach the already-bound real-physics RayScan term and its caster."""
+        """Attach the bound RayScan term and its fixed caster geometry."""
         if self.term is term and self._geometry is not None:
             return
         self.term = term
         state = term._env.backend.get_ray_geometry_state()
         device = term._device
+        if term._pose_pos is None or term._pose_quat is None:
+            raise RuntimeError("RayScan pose storage is not bound")
+        self._pose_work_pos = torch.empty_like(term._pose_pos)
+        self._pose_work_quat = torch.empty_like(term._pose_quat)
         self._geometry = {
             "sizes": torch.as_tensor(state.geom_sizes, dtype=torch.float32, device=device).clone(),
             "local_pos": torch.as_tensor(
@@ -708,16 +739,41 @@ class RayCameraExternalRenderer:
             "names": tuple(state.geom_names),
         }
         self._physics_sizes = self._geometry["sizes"].clone()
-        scene_index = {name: index for index, name in enumerate(self._geometry["names"])}
-        indices: list[int] = []
+        self._scene_names = tuple(term._pose_body_names)
+        scene_index = {name: index for index, name in enumerate(self._scene_names)}
+        geometry_index = {name: index for index, name in enumerate(self._geometry["names"])}
+        robot_indices: list[int] = []
+        for body_name in self.body_pose.body_names:
+            target = next(
+                (
+                    scene_index[name]
+                    for name in (body_name, f"robot/{body_name}")
+                    if name in scene_index
+                ),
+                None,
+            )
+            if target is None:
+                raise KeyError(f"RayScan scene has no predicted robot body {body_name!r}")
+            robot_indices.append(target)
+        self._robot_scene_indices = tuple(robot_indices)
+
+        box_scene_indices: list[int] = []
+        box_geom_indices: list[int] = []
         for slot in range(self.terrain_boxes.shape[-2]):
             logical = box_name(slot)
             candidates = (logical, f"{logical}/box")
-            target = next((scene_index[name] for name in candidates if name in scene_index), None)
-            if target is None:
-                raise KeyError(f"RayScan geometry has no parkour geom {logical!r}")
-            indices.append(target)
-        self._box_geom_indices = tuple(indices)
+            geom_index = next(
+                (geometry_index[name] for name in candidates if name in geometry_index), None
+            )
+            scene_target = next(
+                (scene_index[name] for name in candidates if name in scene_index), None
+            )
+            if geom_index is None or scene_target is None:
+                raise KeyError(f"RayScan scene has no parkour geom {logical!r}")
+            box_geom_indices.append(geom_index)
+            box_scene_indices.append(scene_target)
+        self._box_geom_indices = tuple(box_geom_indices)
+        self._box_scene_indices = tuple(box_scene_indices)
 
     def to(self, device: str | torch.device) -> "RayCameraExternalRenderer":
         """Keep the renderer on the caster's device; cross-device tracing is unsupported."""
@@ -734,8 +790,17 @@ class RayCameraExternalRenderer:
         terrain_ids: torch.Tensor,
         *,
         env_ids: torch.Tensor | None = None,
+        env_start: int | None = None,
+        camera_noise: torch.Tensor | None = None,
+        copy_result: bool = True,
     ) -> torch.Tensor:
-        """Trace predicted state poses without writing them into real physics."""
+        """Trace predicted state poses without writing them into real physics.
+
+        ``env_start`` identifies a contiguous destination range matching the
+        input batch. It lets the fixed visual split use sliced ray buffers and
+        skip transforms for non-vision rows. Set ``copy_result=False`` when the
+        caller consumes the caster-owned result before the next trace.
+        """
         term = self.term
         if term is None or not term._bound or term._caster is None:
             raise RuntimeError("external RayCamera renderer requires a bound real RayScan term")
@@ -743,8 +808,18 @@ class RayCameraExternalRenderer:
             raise RuntimeError("RayScan has no bound full-scene pose layout")
         batch = state[0].shape[0]
         capacity = int(term._env.num_envs)
+        if env_start is not None:
+            if isinstance(env_start, bool) or not isinstance(env_start, int):
+                raise TypeError("env_start must be an integer")
+            if env_start < 0 or env_start + batch > capacity:
+                raise ValueError(
+                    f"env_start range [{env_start}, {env_start + batch}) exceeds capacity {capacity}"
+                )
         if env_ids is None:
-            env_ids = torch.arange(batch, dtype=torch.int64, device=state[0].device)
+            env_start = 0 if env_start is None else env_start
+            env_ids = torch.arange(
+                env_start, env_start + batch, dtype=torch.int64, device=state[0].device
+            )
         if (
             env_ids.shape != (batch,)
             or env_ids.dtype not in (torch.int32, torch.int64)
@@ -753,6 +828,11 @@ class RayCameraExternalRenderer:
             raise ValueError("env_ids must be one device-local integer id per rendered row")
         if batch > capacity:
             raise ValueError(f"external RayCamera batch {batch} exceeds caster capacity {capacity}")
+        row_slice = slice(env_start, env_start + batch) if env_start is not None else None
+        if camera_noise is not None and row_slice is None:
+            raise ValueError("camera_noise requires a contiguous env_start range")
+        if camera_noise is not None and (camera_noise.shape != (batch, 7) or camera_noise.device != state[0].device):
+            raise ValueError("camera_noise must have shape (batch, 7) on the renderer device")
         if terrain_ids.shape != (batch,):
             raise ValueError(f"terrain_ids must have shape ({batch},), got {terrain_ids.shape}")
         table_width = self.terrain_boxes.shape[1]
@@ -762,36 +842,45 @@ class RayCameraExternalRenderer:
         if boxes.shape != (batch, self.terrain_boxes.shape[-2], 10):
             raise ValueError("terrain table does not match the RayCamera box pool")
 
-        # Preserve static floor and unused body rows from the latest physics pose;
-        # overwrite only the predicted robot and the current parkour box pool.
-        pos_w = term._pose_pos.detach().clone()
-        quat_w = term._pose_quat.detach().clone()
-        scene_names = tuple(term._pose_body_names)
+        pose_work_pos, pose_work_quat = self._pose_work_pos, self._pose_work_quat
+        geometry = self._geometry
+        physics_sizes = self._physics_sizes
+        if (
+            pose_work_pos is None
+            or pose_work_quat is None
+            or geometry is None
+            or physics_sizes is None
+        ):
+            raise RuntimeError("RayCamera caster geometry is not bound")
+        if row_slice is None:
+            pose_work_pos.copy_(term._pose_pos)
+            pose_work_quat.copy_(term._pose_quat)
+            target_rows = env_ids
+            geometry_rows = env_ids
+        else:
+            pose_work_pos[row_slice].copy_(term._pose_pos[row_slice])
+            pose_work_quat[row_slice].copy_(term._pose_quat[row_slice])
+            target_rows = row_slice
+            geometry_rows = row_slice
+        pos_w, quat_w = pose_work_pos, pose_work_quat
         aux_state = torch.cat((state[0], mat_to_quat(state[1])), dim=-1)
         robot_pos, robot_quat = self.body_pose(aux_state, state[4])
-        robot_pos = robot_pos + self.command._env_origins[env_ids].unsqueeze(1)
-        scene_index = {name: index for index, name in enumerate(scene_names)}
-        for body_index, body_name in enumerate(self.body_pose.body_names):
-            candidates = (body_name, f"robot/{body_name}")
-            target = next((scene_index[name] for name in candidates if name in scene_index), None)
-            if target is None:
-                raise KeyError(f"RayScan scene has no predicted robot body {body_name!r}")
-            pos_w[env_ids, target] = robot_pos[..., body_index, :]
-            quat_w[env_ids, target] = robot_quat[..., body_index, :]
+        origins = (
+            self.command._env_origins[row_slice]
+            if row_slice is not None
+            else self.command._env_origins[env_ids]
+        )
+        robot_pos = robot_pos + origins.unsqueeze(1)
+        for body_index, target in enumerate(self._robot_scene_indices):
+            pos_w[target_rows, target] = robot_pos[..., body_index, :]
+            quat_w[target_rows, target] = robot_quat[..., body_index, :]
 
-        origins = self.command._env_origins[env_ids]
-        geometry = self._geometry
-        assert geometry is not None
-        old_sizes = geometry["sizes"][env_ids].clone()
-        for slot, geom_index in enumerate(self._box_geom_indices):
-            logical = box_name(slot)
-            candidates = (logical, f"{logical}/box")
-            target = next((scene_index[name] for name in candidates if name in scene_index), None)
-            if target is None:
-                raise KeyError(f"RayScan scene has no parkour body {logical!r}")
-            pos_w[env_ids, target] = boxes[:, slot, :3] + origins
-            quat_w[env_ids, target] = boxes[:, slot, 3:7]
-            geometry["sizes"][env_ids, geom_index] = 0.5 * boxes[:, slot, 7:10]
+        for slot, (geom_index, target) in enumerate(
+            zip(self._box_geom_indices, self._box_scene_indices, strict=True)
+        ):
+            pos_w[target_rows, target] = boxes[:, slot, :3] + origins
+            quat_w[target_rows, target] = boxes[:, slot, 3:7]
+            geometry["sizes"][geometry_rows, geom_index] = 0.5 * boxes[:, slot, 7:10]
 
         from unisim.perception import RayGeometryTensorView
         from unisim.perception.descriptors import PoseTensorView
@@ -805,22 +894,59 @@ class RayCameraExternalRenderer:
                 geom_mesh_ids=geometry["mesh_ids"],
             )
         )
-        pose = PoseTensorView(scene_names, pos_w, quat_w)
+        pose = PoseTensorView(self._scene_names, pos_w, quat_w)
         term._caster.update_pose_tensor(pose)
-        term._refresh_attachment_rays(pose)
+        if row_slice is None:
+            term._refresh_attachment_rays(pose)
+            ray_origins = term._ray_origins[env_ids]
+            ray_directions = term._ray_directions[env_ids]
+        else:
+            ray_origins, ray_directions = self._refresh_attachment_rays_rows(
+                term, pose, row_slice, camera_noise
+            )
         try:
             result = term._caster.trace_tensor(
-                term._ray_origins[env_ids],
-                term._ray_directions[env_ids],
+                ray_origins,
+                ray_directions,
                 term.ray_pattern.max_distance,
                 env_ids=env_ids,
                 outputs=term._outputs,
                 min_distance=term.ray_pattern.min_distance,
                 ray_filter=term._ray_filter,
             )
-            return result.distance.clone()
+            return result.distance.clone() if copy_result else result.distance
         finally:
-            geometry["sizes"][env_ids] = old_sizes
+            geometry["sizes"][geometry_rows] = physics_sizes[geometry_rows]
+
+    @staticmethod
+    def _refresh_attachment_rays_rows(
+        term: Any, pose: Any, row_slice: slice, camera_noise: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Refresh only a contiguous range using RayScan's exact transform path."""
+        from unisim.perception.descriptors import PoseTensorView
+
+        full_origins = term._ray_origins
+        full_directions = term._ray_directions
+        if full_origins is None or full_directions is None:
+            raise RuntimeError("RayScan attachment ray buffers are not bound")
+        command = getattr(term, "_visual_command", None)
+        if command is None or not isinstance(command.camera_noise, torch.Tensor):
+            raise RuntimeError("RayScan visual command is not bound")
+        full_camera_noise = command.camera_noise
+        origins, directions = full_origins[row_slice], full_directions[row_slice]
+        subset_pose = PoseTensorView(
+            pose.body_names, pose.pos_w[row_slice], pose.quat_w[row_slice]
+        )
+        if camera_noise is None:
+            camera_noise = full_camera_noise[row_slice]
+        try:
+            term._ray_origins, term._ray_directions = origins, directions
+            command.camera_noise = camera_noise
+            term._refresh_attachment_rays(subset_pose)
+        finally:
+            term._ray_origins, term._ray_directions = full_origins, full_directions
+            command.camera_noise = full_camera_noise
+        return origins, directions
 
 
 def visual_ray_scan(env: Any) -> torch.Tensor:
@@ -855,7 +981,7 @@ def visual_ray_scan(env: Any) -> torch.Tensor:
         dtype=torch.float32,
         device=env.device,
     )
-    if start < env.num_envs:
+    if start < env.num_envs and not env._learner_owns_goal_collection:
         aux = command.sensor_aux[start:]
         joint = command.sensor_joint[start:]
         zeros3 = torch.zeros_like(aux[:, :3])
@@ -872,6 +998,8 @@ def visual_ray_scan(env: Any) -> torch.Tensor:
             state,
             command.terrain_command.terrain_ids[start:],
             env_ids=env_ids,
+            env_start=start,
+            copy_result=False,
         )
     command.ray_distance = value
     return value

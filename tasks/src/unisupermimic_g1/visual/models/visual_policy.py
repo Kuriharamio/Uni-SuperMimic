@@ -24,7 +24,12 @@ def build_mlp(input_dim: int, hidden_dims: tuple[int, ...], output_dim: int) -> 
 
 
 class HistoryGoalEncoder(nn.Module):
-    """Encoder split into a goal-only embedding and history-aware head."""
+    """Encoder split into a goal-only embedding and history-aware head.
+
+    The latent-BC branch reuses the goal embedding from the policy forward. Its
+    goal inputs must therefore be non-differentiable, as they are for the
+    rendered visual task.
+    """
 
     def embed(self, goal: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
@@ -184,6 +189,7 @@ class MultiEncoderAE(nn.Module):
         slots = self.slot_ranges(obs_hist.shape[0])
         history = self.obs_normalizer(obs_hist)
         outputs: list[torch.Tensor] = []
+        embeddings: dict[str, torch.Tensor] = {}
         for name, (lo, hi) in zip(self._task_names, slots, strict=True):
             if lo == hi:
                 continue
@@ -192,10 +198,11 @@ class MultiEncoderAE(nn.Module):
             encoder = self.encoders[name]
             goal_n = self._goal(name, goals, lo, hi)
             if isinstance(encoder, HistoryGoalEncoder):
-                outputs.append(encoder(goal_n, history[lo:hi]))
+                embeddings[name] = encoder.embed(goal_n)
+                outputs.append(encoder.head(embeddings[name], history[lo:hi]))
             else:
                 outputs.append(encoder(goal_n))
-        self._aux_loss = self._compute_aux_loss(goals, slots, history)
+        self._aux_loss = self._compute_aux_loss(goals, slots, history, embeddings)
         latents = torch.cat([torch.tanh(output) for output in outputs], dim=0)
         return self.decoder(torch.cat((latents, history.flatten(start_dim=1)), dim=-1))
 
@@ -204,10 +211,16 @@ class MultiEncoderAE(nn.Module):
         goals: Mapping[str, torch.Tensor],
         slots: list[tuple[int, int]],
         history: torch.Tensor,
+        embeddings: Mapping[str, torch.Tensor],
     ) -> torch.Tensor:
         loss = torch.zeros(history.shape[0], device=history.device)
         anchor_lo, anchor_hi = slots[0]
-        if not self.training or self.latent_bc_weight == 0.0 or anchor_lo == anchor_hi:
+        if (
+            not self.training
+            or not torch.is_grad_enabled()
+            or self.latent_bc_weight == 0.0
+            or anchor_lo == anchor_hi
+        ):
             return loss
         anchor_goal = self._goal(self._anchor, goals, 0, history.shape[0]).detach()
         anchor_encoder = self.encoders[self._anchor]
@@ -218,7 +231,7 @@ class MultiEncoderAE(nn.Module):
             task_goal = self._goal(name, goals, lo, hi).detach()
             detached_history = history[lo:hi].detach()
             if isinstance(encoder, HistoryGoalEncoder):
-                latent = torch.tanh(encoder(task_goal, detached_history))
+                latent = torch.tanh(encoder.head(embeddings[name], detached_history))
             else:
                 latent = torch.tanh(encoder(task_goal))
             with torch.no_grad():

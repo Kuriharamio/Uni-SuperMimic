@@ -295,6 +295,33 @@ def make_transition_info(
     }
 
 
+def make_transition_info_from_flat(
+    state: torch.Tensor,
+    next_state: FloatingBaseState,
+    action: torch.Tensor,
+    previous_action: torch.Tensor,
+    context: torch.Tensor,
+    reward: torch.Tensor,
+    frames: torch.Tensor,
+    ep_step: torch.Tensor,
+    hard: torch.Tensor,
+    timeout: torch.Tensor,
+) -> dict[str, torch.Tensor]:
+    """Materialize a transition from the current-info buffer's flattened state."""
+    return {
+        "s": state.detach().clone(),
+        "s1": flatten_state(next_state).detach().clone(),
+        "a": action.detach().clone(),
+        "a_prev": previous_action.detach().clone(),
+        "xi": context.detach().clone(),
+        "r": reward.detach().clone(),
+        "f": frames.detach().clone(),
+        "ep_step": ep_step.detach().clone(),
+        "term": hard.detach().clone(),
+        "done": (hard | timeout).detach().clone(),
+    }
+
+
 def merge_current_info(
     previous: dict[str, torch.Tensor],
     current: dict[str, torch.Tensor],
@@ -1164,8 +1191,15 @@ def supermimic_goal(
 
 def supermimic_reward(env: ManagerBasedRlEnv, command_name: str = "motion") -> torch.Tensor:
     command = _command(env, command_name)
-    return command.mdp.reward(
-        command.state(),
+    reward = getattr(command.mdp, "manager_reward", command.mdp.reward)
+    if getattr(command, "_manager_state_cache_step", None) == env.common_step_counter:
+        state = command._manager_state_cache
+    else:
+        state = command.state()
+    command._manager_state_cache = None
+    command._manager_state_cache_step = None
+    return reward(
+        state,
         MDP.aux(command.f + 1),
         env.action_manager.action,
         command.a_prev,
@@ -1176,7 +1210,11 @@ def supermimic_termination(env: ManagerBasedRlEnv, command_name: str = "motion")
     command = _command(env, command_name)
     if bool(getattr(command, "eval_mode", False)):
         return torch.zeros_like(command.f, dtype=torch.bool)
-    return command.mdp.termination(command.state(), MDP.aux(command.f + 1))
+    state = command.state()
+    command._manager_state_cache = state
+    command._manager_state_cache_step = env.common_step_counter
+    termination = getattr(command.mdp, "manager_termination", command.mdp.termination)
+    return termination(state, MDP.aux(command.f + 1))
 
 
 def supermimic_timeout(env: ManagerBasedRlEnv, command_name: str = "motion") -> torch.Tensor:

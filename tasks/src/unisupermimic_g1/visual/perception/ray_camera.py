@@ -12,7 +12,6 @@ from unisupermimic.contracts.geometry import matvec, quat_to_mat
 
 from .depth_noise import DepthNoise, DepthNoiseConfig, image_offset
 
-
 @dataclass(frozen=True)
 class RayCameraDepthConfig:
     """Fixed optical-depth and normalization parameters for the policy sensor."""
@@ -91,8 +90,8 @@ def apply_mount_noise(
         -1,
     )
     local_rotation = quat_to_mat(quat)
-    local_directions = torch.einsum("bij,rj->bri", local_rotation, local_directions)
-    directions = torch.einsum("bij,brj->bri", body_rotation, local_directions)
+    world_rotation = torch.matmul(body_rotation, local_rotation)
+    directions = torch.einsum("bij,rj->bri", world_rotation, local_directions)
     return origins, directions
 
 

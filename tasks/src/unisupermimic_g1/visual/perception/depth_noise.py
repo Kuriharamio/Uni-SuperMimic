@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -43,6 +44,7 @@ class DepthNoise(nn.Module):
         super().__init__()
         self.cfg = cfg
         self._far = far
+        self._compiled_apply_noise: Callable[..., torch.Tensor] | None = None
         sobel_x = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]])
         self.register_buffer(
             "_sobel", torch.stack((sobel_x, sobel_x.T)).unsqueeze(1), persistent=False
@@ -53,6 +55,15 @@ class DepthNoise(nn.Module):
             lattice = torch.randn(4096, 1, *_HOLE_LATTICE, generator=generator)
             field = F.interpolate(lattice, size=image_shape, mode="bicubic", align_corners=True)
             self._hole_level = FallbackQuantile(field.flatten()[::16], cfg.hole_share)
+
+    def _apply(self, fn, recurse: bool = True):
+        self._compiled_apply_noise = None
+        return super()._apply(fn, recurse)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state["_compiled_apply_noise"] = None
+        return state
 
     def _apply_noise(
         self,
@@ -96,21 +107,23 @@ class DepthNoise(nn.Module):
             )
         batch = depth.shape[0]
         device = depth.device
-        return self._apply_noise(
-            depth,
-            offset,
-            torch.rand_like(depth),
-            torch.randint(-1, 2, depth.shape, device=device),
-            torch.randint(-1, 2, depth.shape, device=device),
-            torch.randn(batch, 1, *_HOLE_LATTICE, device=device),
-            torch.randn_like(depth),
-        )
+        chance = torch.rand_like(depth)
+        row_jitter = torch.randint(-1, 2, depth.shape, device=device)
+        col_jitter = torch.randint(-1, 2, depth.shape, device=device)
+        lattice = torch.randn(batch, 1, *_HOLE_LATTICE, device=device)
+        pixel_noise = torch.randn_like(depth)
+        apply_noise = self._apply_noise
+        if depth.is_cuda:
+            if self._compiled_apply_noise is None:
+                self._compiled_apply_noise = torch.compile(apply_noise)
+            apply_noise = self._compiled_apply_noise
+        return apply_noise(depth, offset, chance, row_jitter, col_jitter, lattice, pixel_noise)
 
     def forward_suffix(self, depth: torch.Tensor, offset: torch.Tensor, start: int) -> torch.Tensor:
         """Noise selected rows without drawing random values for motion rows."""
         if depth.ndim != 3 or not 0 <= start <= offset.shape[0]:
             raise ValueError("selected depth needs a valid full-batch suffix")
-        batch, (height, width) = offset.shape[0], depth.shape[1:]
+        batch = offset.shape[0]
         if depth.shape[0] != batch - start:
             raise ValueError("selected depth rows must equal full batch minus start")
         if start == batch:

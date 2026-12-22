@@ -70,10 +70,10 @@ class SensorHistory:
             raise ValueError("restarted and samples must be on the same device")
         aux_state, joint_pos = aux_state.detach(), joint_pos.detach()
         aux_mask = restarted[:, None, None]
-        self._aux.copy_(torch.where(aux_mask, aux_state[:, None], self._aux))
-        self._joints.copy_(torch.where(aux_mask, joint_pos[:, None], self._joints))
+        torch.where(aux_mask, aux_state[:, None], self._aux, out=self._aux)
+        torch.where(aux_mask, joint_pos[:, None], self._joints, out=self._joints)
         fresh = torch.empty_like(self._noise).uniform_(-1.0, 1.0)
-        self._noise.copy_(torch.where(restarted[:, None], fresh, self._noise))
+        torch.where(restarted[:, None], fresh, self._noise, out=self._noise)
 
     def _validate_sample(self, aux_state: torch.Tensor, joint_pos: torch.Tensor) -> None:
         if self._aux is None or self._joints is None or self._noise is None:

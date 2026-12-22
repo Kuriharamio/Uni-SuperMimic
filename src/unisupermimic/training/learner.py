@@ -588,17 +588,15 @@ class SuperMimicLearner:
         # The captured critic loop was over ROCm's node budget: it runs eagerly from now on.
         self._critic_graph_refused = False
         if self._critic_graph_enabled:
-            # A captured graph freezes every Python float it reads, but ``train()`` re-binds
-            # a float lr on the param group each iteration (cosine decay). The capturable
-            # fused Adam takes the learning rate from a device tensor instead, which
-            # ``_sync_critic_lr`` refreshes between replays. It is the same fused kernel, so
-            # the updates stay bit-identical to the float-lr path.
+            # Captured Adam reads a device learning rate so schedules and resume stay live.
             self._v_lr = torch.tensor(config.lr, dtype=torch.float32, device=self.device)
             self.opt_v = torch.optim.Adam(
                 self._critic_params, lr=self._v_lr, fused=True, capturable=True
             )
         else:
-            self.opt_v = torch.optim.Adam(self.critic.parameters(), lr=config.lr, fused=fused_adam)
+            self.opt_v = torch.optim.Adam(
+                self.critic.parameters(), lr=config.lr, fused=fused_adam
+            )
         self._v_mean = torch.zeros((), device=self.device)
         self._v_std = torch.ones((), device=self.device)
         self._v_ema = 0.01
@@ -1817,8 +1815,7 @@ class SuperMimicLearner:
             tuple(flat_targets.shape),
             tuple(permutations.shape),
         )
-        # Before any capture: the graph must record the fused Adam reading the lr tensor, so
-        # the tensor has to be the group's lr by then (a float on the group would be baked in).
+        # Keep the captured fused Adam bound to its live device learning rate.
         self._sync_critic_lr()
         tensors = self._critic_graph_tensors()
         state = self._critic_graph_state
@@ -2003,11 +2000,6 @@ class SuperMimicLearner:
         self.opt_pi.load_state_dict(optimizers["policy"])
         self.opt_v.load_state_dict(optimizers["critic"])
         if self._critic_graph_enabled:
-            # ``Optimizer.load_state_dict`` installs the saved param groups wholesale. A
-            # checkpoint from the eager critic loop (or from before the graph existed)
-            # carries ``capturable=False`` and a float learning rate; the captured loop
-            # needs the capturable fused kernel, and torch refuses to record anything
-            # else. ``_sync_critic_lr`` puts its device rate back before the capture.
             for group in self.opt_v.param_groups:
                 group["capturable"] = True
                 group["fused"] = True
