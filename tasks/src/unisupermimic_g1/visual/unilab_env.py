@@ -402,7 +402,8 @@ class VisualParkourManagerBasedRlEnv(SuperMimicManagerBasedRlEnv):
             compile_heads()
 
     def configure_supermimic_learner_collection(self) -> None:
-        """Skip manager-only visual rendering; the learner computes the live goal itself."""
+        """Configure manager heads and visual collection for learner-owned goals."""
+        self.compile_supermimic_manager_heads()
         self._learner_owns_goal_collection = True
 
     def apply_action(self, actions: torch.Tensor, state: Any) -> torch.Tensor:

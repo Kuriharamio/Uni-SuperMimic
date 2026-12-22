@@ -316,6 +316,9 @@ class SuperMimicLearner:
             env.configure_supermimic_exam_margin(
                 frontier_frac=config.frontier_frac, fail_ema=config.fail_ema
             )
+        configure_collection = getattr(env, "configure_supermimic_learner_collection", None)
+        if callable(configure_collection):
+            configure_collection()
         self._exam_rows_planned = exam_rows
         # Margin mode re-selects the exam clips at iteration boundaries.
         self._margin_exam_env: MarginExamEnv | None = (
