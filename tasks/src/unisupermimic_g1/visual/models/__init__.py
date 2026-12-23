@@ -1,7 +1,13 @@
 """Visual actor components."""
 
+from unisupermimic.models.visual import (
+    DepthEncoder,
+    HistoryGoalEncoder,
+    MultiEncoderAE,
+    VisualTaskSpec,
+)
+
 from .factory import build_visual_actor
-from .visual_policy import DepthEncoder, HistoryGoalEncoder, MultiEncoderAE, VisualTaskSpec
 
 __all__ = [
     "DepthEncoder",

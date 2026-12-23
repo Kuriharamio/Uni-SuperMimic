@@ -54,6 +54,8 @@ pip install "unisupermimic[tensorboard]"     # 再加上参考的训练日志 si
 - 两者之外任务具备的 **MDP 头**——观测、目标、软终止、critic 特征、上下文、辅助张量——在 `MdpBase` 里都有默认值；
 - **环境**：每一步在两个 `info` 键下发布 learner 的记录（`s`、`a`、`r`、`s1`、`done`，其余随意）；actor（策略网络）也可以替换。
 
+库也提供基于深度图的 SuperVisualMimic actor 组件（`DepthEncoder`、`VisualTaskSpec` 和 `MultiEncoderAE`）。下游视觉任务提供相机观测、目标布局和环境适配器；G1 应用提供对应的任务侧 actor 工厂。
+
 ```python
 from unisupermimic import FloatingBaseCodec, RunConfig, SuperMimicConfig, SuperMimicLearner, SuperMimicLogger
 from unisupermimic.contracts import MdpBase
@@ -89,6 +91,7 @@ src/unisupermimic/                 # 库（PyPI：unisupermimic）
 │   │   └── env.py                 # actor 与环境协议（含 exams）
 │   ├── models/                    # learner 的网络与优化器
 │   │   ├── networks.py            # 世界模型、策略、critic、running normalization
+│   │   ├── visual.py              # 深度编码器、视觉任务 slot 与共享 actor
 │   │   └── optim.py               # MuonAdam
 │   └── training/                  # learner 及其训练组件
 │       ├── learner.py             # SuperMimicLearner：采集、更新、训练循环、检查点

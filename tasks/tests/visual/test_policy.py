@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 
 from unisupermimic import ALGORITHM, CHECKPOINT_FORMAT
+from unisupermimic.models.visual import MultiEncoderAE as CoreMultiEncoderAE
 from unisupermimic_g1.visual.models.factory import build_visual_actor
 from unisupermimic_g1.visual.models.visual_policy import (
     DepthEncoder,
@@ -51,6 +52,10 @@ def test_depth_encoder_shape():
     goal = torch.randn(3, 8 * 12 + 3)
     history = torch.randn(3, 2, 5)
     assert encoder(goal, history).shape == (3, 4)
+
+
+def test_legacy_module_reexports_core_visual_actor_types():
+    assert MultiEncoderAE is CoreMultiEncoderAE
 
 
 def test_factory_builds_motion_anchor_and_vision_slots():

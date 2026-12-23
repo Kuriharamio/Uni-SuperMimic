@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .visual_policy import DepthEncoder, MultiEncoderAE, VisualTaskSpec, build_mlp
+from unisupermimic.models.visual import DepthEncoder, MultiEncoderAE, VisualTaskSpec, build_mlp
 
 
 def build_visual_actor(

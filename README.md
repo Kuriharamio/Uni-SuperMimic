@@ -54,6 +54,11 @@ A task provides two things and overrides the rest only when it has them:
 - the **MDP heads** beyond those two — observation, goal, soft termination, critic features, context, auxiliary tensors — each with a default in `MdpBase`;
 - an **environment** that publishes the learner's records each step under two `info` keys (`s`, `a`, `r`, `s1`, `done` and whatever else it likes); the actor (policy network) can be replaced as well.
 
+The library also ships the depth-based SuperVisualMimic actor components
+(`DepthEncoder`, `VisualTaskSpec`, and `MultiEncoderAE`). A downstream visual
+task provides its camera observations, goal layout and environment adapter;
+the G1 application supplies one task-specific actor factory.
+
 ```python
 from unisupermimic import FloatingBaseCodec, RunConfig, SuperMimicConfig, SuperMimicLearner, SuperMimicLogger
 from unisupermimic.contracts import MdpBase
@@ -90,6 +95,7 @@ src/unisupermimic/                 # the library (PyPI: unisupermimic)
 │   │   └── env.py                 # Actor and environment protocols (exams included)
 │   ├── models/                    # the learner's networks and their optimizer
 │   │   ├── networks.py            # World model, policy, critic, running normalization
+│   │   ├── visual.py              # Depth encoder, visual task slots and shared actor
 │   │   └── optim.py               # MuonAdam
 │   └── training/                  # the learner and what it trains with
 │       ├── learner.py             # SuperMimicLearner: collect, updates, train loop, checkpoints

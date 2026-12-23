@@ -237,6 +237,50 @@ instead implements `forward(obs_hist, goal, aux)` and, when present,
 parameters and buffers. The default `pi_opt="muon"` needs at least three
 `nn.Linear` layers in the actor; a smaller one goes with `pi_opt="adam"`.
 
+For depth-based visual tasks, the package provides `DepthEncoder`,
+`VisualTaskSpec`, and `MultiEncoderAE`. A task declares the goal width and
+encoder constructor for each slot; its environment and MDP provide the
+concatenated goals and allocate each collected batch across those slots. The
+visual actor exposes its latent behavior-cloning loss and Muon modules through
+the same hooks above, so it trains through `SuperMimicLearner` without a
+separate learner loop:
+
+```python
+from unisupermimic import DepthEncoder, MultiEncoderAE, VisualTaskSpec
+from unisupermimic.models.visual import build_mlp
+
+def build_motion_encoder(obs_dim, history_length, hidden, latent_dim):
+    del obs_dim, history_length
+    return build_mlp(motion_goal_dim, hidden, latent_dim)
+
+def build_depth_encoder(obs_dim, history_length, hidden, latent_dim):
+    return DepthEncoder(
+        image_shape=(height, width),
+        command_dim=command_dim,
+        obs_dim=obs_dim,
+        history_length=history_length,
+        hidden_dims=hidden,
+        latent_dim=latent_dim,
+    )
+
+actor = MultiEncoderAE(
+    obs_dim=mdp.obs_dim,
+    action_dim=mdp.codec.action_dim,
+    task_specs=[
+        VisualTaskSpec("motion", motion_goal_dim, build_motion_encoder, normalize_goal=True),
+        VisualTaskSpec("vision", height * width + command_dim, build_depth_encoder),
+    ],
+    slot_mix={"motion": 0.5, "vision": 0.5},
+    history_length=mdp.history_length,
+)
+learner = SuperMimicLearner(env, config, checkpoint_dir, actor=actor, seed=0)
+```
+
+`build_visual_actor` in the G1 application supplies its own dimensions and
+motion/vision mix. A downstream task supplies its camera observations, goal
+layout, MDP, and environment adapter; the core package does not include a
+camera backend or task configuration.
+
 For custom exploration, pass `exploration=Gaussian(std)` or
 `exploration=AR1(rho, scale)` to `SuperMimicLearner` instead of setting
 `action_noise_std`. AR(1) keeps its state in device buffers, resets rows at
