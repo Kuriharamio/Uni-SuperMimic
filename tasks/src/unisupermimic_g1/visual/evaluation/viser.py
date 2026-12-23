@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import tempfile
 import threading
+import time
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,7 @@ class _PlaybackEnvProxy:
 
 
 class VisualParkourPlaybackSession:
-    """One-clip clock or commander rollout for the UniLab Viser viewer."""
+    """One-clip clock or commander rollout for visual parkour playback."""
 
     def __init__(
         self,
@@ -104,6 +105,11 @@ class VisualParkourPlaybackSession:
         dirty = self._scene_dirty
         self._scene_dirty = False
         return dirty
+
+    @property
+    def requested_clip_name(self) -> str:
+        with self._clip_request_lock:
+            return self._data.names[self._requested_clip_id]
 
     def _configure_policy(self) -> None:
         if self._mode != "commander":
@@ -228,6 +234,131 @@ def _save_variant8_model(env: Any, data: EvaluationData, clip_id: int, path: Pat
     mujoco.mj_saveModel(model, str(path))
 
 
+def _load_viser_model(env: Any) -> Any:
+    import mujoco
+
+    source = env.get_playback_model(0)
+    if isinstance(source, mujoco.MjModel):
+        return source
+    if isinstance(source, (str, PathLike)):
+        source_path = Path(source)
+        if source_path.suffix.lower() == ".mjb":
+            return mujoco.MjModel.from_binary_path(str(source_path))
+        return mujoco.MjModel.from_xml_path(str(source_path))
+    raise TypeError(f"unsupported Viser playback model type: {type(source)!r}")
+
+
+def _run_visual_parkour_viser_session(
+    session: VisualParkourPlaybackSession,
+    *,
+    port: int,
+    display_mode: str,
+    start_paused: bool,
+    speed: float,
+) -> None:
+    import mujoco
+    import viser
+    from unilab.visualization.interactive_playback import PlaybackControls
+    from unilab.visualization.playback_state import (
+        PhysicsStateApplier,
+        assert_physics_state_playback_supported,
+    )
+    from unilab.visualization.viser_scene import MujocoViserScene
+
+    env = session.env
+    assert_physics_state_playback_supported(env, entrypoint="unisupermimic-eval --viser")
+    server = viser.ViserServer(port=int(port))
+
+    with server.gui.add_folder("Clip Navigation", expand_by_default=True):
+        clip_text = server.gui.add_text(
+            "Clip", initial_value=session.requested_clip_name, disabled=True
+        )
+        previous_clip_button = server.gui.add_button("Previous Clip")
+        next_clip_button = server.gui.add_button("Next Clip")
+
+    with server.gui.add_folder("Controls", expand_by_default=True):
+        display_dropdown = server.gui.add_dropdown(
+            "Display",
+            options=("all", "single"),
+            initial_value=display_mode if display_mode in {"all", "single"} else "single",
+        )
+        env_dropdown = server.gui.add_dropdown(
+            "Environment", options=("env_0",), initial_value="env_0"
+        )
+        pause_button = server.gui.add_button("Pause / Resume")
+        step_button = server.gui.add_button("Step")
+        speed_slider = server.gui.add_slider("Speed", min=0.1, max=5.0, step=0.1, initial_value=1.0)
+
+    controls = PlaybackControls(paused=bool(start_paused), speed=float(speed))
+    speed_slider.value = controls.speed
+    env_dropdown.disabled = str(display_dropdown.value) == "all"
+
+    def _build_scene() -> dict[str, Any]:
+        model = _load_viser_model(env)
+        return {
+            "model": model,
+            "data": mujoco.MjData(model),
+            "applier": PhysicsStateApplier(env, model, env_index=0),
+            "scene": MujocoViserScene(server, model, name_prefix="/mujoco/single"),
+        }
+
+    @previous_clip_button.on_click
+    def _on_previous_clip(event: Any) -> None:
+        del event
+        clip_text.value = session.shift_clip(-1)
+
+    @next_clip_button.on_click
+    def _on_next_clip(event: Any) -> None:
+        del event
+        clip_text.value = session.shift_clip(1)
+
+    @pause_button.on_click
+    def _on_pause_click(event: Any) -> None:
+        del event
+        controls.toggle_pause()
+
+    @step_button.on_click
+    def _on_step_click(event: Any) -> None:
+        del event
+        if not controls.paused:
+            controls.pause()
+        controls.request_single_step()
+
+    @display_dropdown.on_update
+    def _on_display_mode_update(event: Any) -> None:
+        del event
+        env_dropdown.disabled = str(display_dropdown.value) == "all"
+
+    session.reset()
+    scene_state = _build_scene()
+    print(f"Server running at http://localhost:{server.get_port()}")
+    print("Clip navigation buttons: Previous Clip / Next Clip")
+    print("1 environment(s) loaded. Open browser to view.")
+    print("Press Ctrl+C to quit.")
+
+    try:
+        with torch.inference_mode():
+            while True:
+                t0 = time.perf_counter()
+                controls.set_speed(float(speed_slider.value))
+                session.advance(controls)
+                if session.refresh_playback_scene():
+                    scene_state["scene"].close()
+                    scene_state = _build_scene()
+                snapshot = session.physics_state()
+                scene_state["applier"].apply(snapshot[0], scene_state["data"])
+                scene_state["scene"].update(scene_state["data"])
+                target_dt = controls.target_dt(float(env.cfg.ctrl_dt))
+                elapsed = time.perf_counter() - t0
+                if target_dt > elapsed:
+                    time.sleep(target_dt - elapsed)
+    except KeyboardInterrupt:
+        print("\n[viser playback] Shutting down.")
+    finally:
+        scene_state["scene"].close()
+        server.stop()
+
+
 def run_visual_parkour_viser(
     env: Any,
     checkpoint: dict[str, Any],
@@ -242,9 +373,9 @@ def run_visual_parkour_viser(
     speed: float = 1.0,
 ) -> None:
     """Run Viser with a deployed visual actor on one held-out test clip."""
-    from unilab.visualization.viser_playback import run_viser_playback
-
     from ..scripts.evaluate import build_deployed_actor
+
+    del max_visible_envs, render_spacing
 
     data = evaluation_data_from_env(env)
     if clip in data.names:
@@ -296,16 +427,12 @@ def run_visual_parkour_viser(
             clip_id=clip_id,
             mode=mode,
         )
-        run_viser_playback(
+        _run_visual_parkour_viser_session(
             session,
             port=port,
-            max_visible_envs=max_visible_envs,
-            env_idx=0,
             display_mode=display_mode,
-            render_spacing=render_spacing,
             start_paused=start_paused,
             speed=speed,
-            entrypoint="unisupermimic-eval --viser (visual parkour)",
         )
 
 
