@@ -674,8 +674,6 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("one of --run_dir or --ckpt is required")
     if args.video_clip is None and args.video_output is not None:
         parser.error("--video_output requires --video_clip")
-    if args.viser and args.ckpt is None:
-        parser.error("--viser requires --ckpt")
     if args.viser_clip is not None and not args.viser:
         parser.error("--viser_clip requires --viser")
     if args.viser and args.video_clip is not None:
@@ -699,6 +697,8 @@ def main(argv: list[str] | None = None) -> None:
             )
         )
     visual_run = visual_run or (checkpoint is not None and is_visual_checkpoint(checkpoint))
+    if args.viser and args.ckpt is None and not visual_run:
+        parser.error("--viser with --run_dir requires a visual parkour run")
     if not visual_run and args.video_clip is not None:
         parser.error("--video_clip is only supported by visual parkour evaluation")
     if not visual_run and args.viser_clip is not None:

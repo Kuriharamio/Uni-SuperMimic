@@ -385,14 +385,14 @@ Visual parkour Viser playback uses one environment and one held-out test clip. `
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --backend mjwarp \
-  --ckpt runs/visual_parkour_001/ckpt_100000.pt \
+  --run_dir runs/visual_php5_001 \
   --mode clock \
   --viser \
   --viser_clip 0 \
   --viser_port 8080
 ```
 
-The clip restarts after it ends. The **Controls** panel has **Previous Clip** and **Next Clip** buttons, plus pause, step, and speed controls. Open <http://localhost:8080> to view it.
+The clip restarts after it ends. The **Controls** panel has **Previous Clip** and **Next Clip** buttons, plus pause, step, and speed controls.
 
 For a remote GPU server, forward the port before opening the browser: `ssh -L 8080:localhost:8080 <server>`. Viser playback is interactive and does not write an MP4; use the video exporter below for file output.
 
