@@ -737,7 +737,7 @@ def main(argv: list[str] | None = None) -> None:
             config_dir = (Path(__file__).resolve().parent / "conf" / "supermimic").resolve()
             with initialize_config_dir(version_base="1.3", config_dir=str(config_dir)):
                 visual_cfg = compose(
-                    config_name="config", overrides=["task=g1_super_mimic/visual_parkour"]
+                    config_name="config", overrides=["task=g1_super_mimic/mjwarp_visual"]
                 )
             if args.dataset == "php5":
                 OmegaConf.update(

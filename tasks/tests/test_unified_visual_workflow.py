@@ -45,8 +45,9 @@ def test_shared_trainer_loads_visual_and_tracking_task_specs():
 
     ensure_registries()
     register_visual_env_task("mjwarp")
-    visual = _compose_task("visual_parkour")
+    visual = _compose_task("mjwarp_visual")
     assert visual.training.task_name == "VisualParkourG1"
+    assert visual.algo.iterations == 90001
     assert visual.algo.policy_type == "visual_parkour"
     assert visual.env.commands.motion.goal_frames == 1
     assert str(visual.env.commands.motion.motion_files[0]).endswith(
@@ -283,7 +284,7 @@ def test_visual_eval_restores_the_matching_test_split(tmp_path, monkeypatch, dat
     terrain = dataset_root / (
         "php_g1_npz_split/train" if dataset == "php5" else "php_stage6_split/train"
     )
-    cfg = _compose_task("visual_parkour")
+    cfg = _compose_task("mjwarp_visual")
     OmegaConf.set_struct(cfg, False)
     OmegaConf.update(cfg, "env.commands.motion.motion_files", [str(library)], merge=False)
     OmegaConf.update(cfg, "env.commands.motion.terrain_dir", str(terrain), merge=False)

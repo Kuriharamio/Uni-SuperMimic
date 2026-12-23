@@ -252,12 +252,13 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
-  task=g1_super_mimic/visual_parkour \
+  task=g1_super_mimic/mjwarp_visual \
+  algo.iterations=90001 \
   training.log_dir=runs/visual_parkour_001
 
 # 续训到新的总轮数
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
-  task=g1_super_mimic/visual_parkour \
+  task=g1_super_mimic/mjwarp_visual \
   algo.resume=true \
   algo.load_run=runs/visual_parkour_001 \
   algo.checkpoint=last.pt \
@@ -268,9 +269,10 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
-  task=g1_super_mimic/visual_parkour \
+  task=g1_super_mimic/mjwarp_visual \
   'env.commands.motion.motion_files=[data/php5/php_g1_train.pt]' \
   env.commands.motion.terrain_dir=data/php5/php_g1_npz_split/train \
+  algo.iterations=20001 \
   training.log_dir=runs/visual_php5_001
 ```
 

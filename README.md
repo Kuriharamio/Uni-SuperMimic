@@ -258,12 +258,13 @@ Visual parkour uses the same Hydra trainer and run controls as tracking tasks. P
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
-  task=g1_super_mimic/visual_parkour \
+  task=g1_super_mimic/mjwarp_visual \
+  algo.iterations=90001 \
   training.log_dir=runs/visual_parkour_001
 
 # Resume the run to a new total iteration target.
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
-  task=g1_super_mimic/visual_parkour \
+  task=g1_super_mimic/mjwarp_visual \
   algo.resume=true \
   algo.load_run=runs/visual_parkour_001 \
   algo.checkpoint=last.pt \
@@ -274,9 +275,10 @@ For PHP5, select both the packed library and matching terrain split:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-train \
-  task=g1_super_mimic/visual_parkour \
+  task=g1_super_mimic/mjwarp_visual \
   'env.commands.motion.motion_files=[data/php5/php_g1_train.pt]' \
   env.commands.motion.terrain_dir=data/php5/php_g1_npz_split/train \
+  algo.iterations=20001 \
   training.log_dir=runs/visual_php5_001
 ```
 
