@@ -245,6 +245,10 @@ visual actor exposes its latent behavior-cloning loss and Muon modules through
 the same hooks above, so it trains through `SuperMimicLearner` without a
 separate learner loop:
 
+Set `goal_is_nondifferentiable=True` for sensor-only task goals. This lets the
+latent-BC branch reuse the policy embedding when a concatenated goal inherits
+`requires_grad` from another task slot.
+
 ```python
 from unisupermimic import DepthEncoder, MultiEncoderAE, VisualTaskSpec
 from unisupermimic.models.visual import build_mlp

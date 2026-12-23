@@ -33,7 +33,13 @@ def build_visual_actor(
         action_dim,
         [
             VisualTaskSpec("motion", motion_goal_dim, build_motion_encoder, normalize_goal=True),
-            VisualTaskSpec("vision", vision_goal_dim, build_vision_encoder, normalize_goal=False),
+            VisualTaskSpec(
+                "vision",
+                vision_goal_dim,
+                build_vision_encoder,
+                normalize_goal=False,
+                goal_is_nondifferentiable=True,
+            ),
         ],
         {"motion": 0.5, "vision": 0.5},
         latent_dim=latent_dim,

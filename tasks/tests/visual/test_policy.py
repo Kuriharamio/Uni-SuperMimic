@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -74,6 +75,43 @@ def test_factory_builds_motion_anchor_and_vision_slots():
     assert actor._task_names == ["motion", "vision"]
     assert actor.slot_ranges(4) == [(0, 2), (2, 4)]
     assert actor(torch.randn(4, 2, 5), torch.randn(4, 6 + 99)).shape == (4, 2)
+
+
+def test_factory_reuses_embedding_when_goal_is_packed_with_differentiable_motion():
+    actor = build_visual_actor(
+        obs_dim=5,
+        action_dim=2,
+        history_length=2,
+        image_shape=(4, 3),
+        command_dim=1,
+        motion_goal_dim=3,
+        latent_dim=4,
+        hidden_dims=(8,),
+        feature_dim=8,
+    )
+    vision = cast(DepthEncoder, actor.encoders["vision"])
+    embed_calls = 0
+
+    def count_cnn_forward(
+        _module: nn.Module, _inputs: tuple[object, ...], _output: object
+    ) -> None:
+        nonlocal embed_calls
+        embed_calls += 1
+
+    handle = vision.cnn.register_forward_hook(count_cnn_forward)
+    motion_goal = torch.randn(4, 3, requires_grad=True)
+    depth_goal = torch.randn(4, 13)
+    goal = torch.cat((motion_goal, depth_goal), dim=-1)
+    vision_goal = torch.split(goal, [3, 13], dim=-1)[1]
+    assert vision_goal.requires_grad
+
+    actor(torch.randn(4, 2, 5), goal)
+    handle.remove()
+    assert embed_calls == 1
+
+    actor.auxiliary_loss().sum().backward()
+    if motion_goal.grad is not None:
+        assert torch.count_nonzero(motion_goal.grad) == 0
 
 
 def test_latent_bc_gradient_boundary_and_main_policy_gradients():

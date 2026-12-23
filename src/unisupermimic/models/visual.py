@@ -94,12 +94,13 @@ class DepthEncoder(HistoryGoalEncoder):
 
 @dataclass(frozen=True)
 class VisualTaskSpec:
-    """One actor goal slot and its encoder constructor."""
+    """One actor goal slot, encoder constructor, and input-gradient contract."""
 
     name: str
     goal_dim: int
     build_encoder: Callable[[int, int, tuple[int, ...], int], nn.Module]
     normalize_goal: bool = False
+    goal_is_nondifferentiable: bool = False
 
 
 class MultiEncoderAE(nn.Module):
@@ -125,6 +126,9 @@ class MultiEncoderAE(nn.Module):
         self.latent_bc_weight = latent_bc_weight
         self.task_specs = task_specs
         self._task_names = [spec.name for spec in task_specs]
+        self._nondifferentiable_goals = {
+            spec.name for spec in task_specs if spec.goal_is_nondifferentiable
+        }
         if len(set(self._task_names)) != len(self._task_names):
             raise ValueError("task names must be unique")
         self._anchor = self._task_names[0]
@@ -248,7 +252,9 @@ class MultiEncoderAE(nn.Module):
             detached_history = history[lo:hi].detach()
             if isinstance(encoder, HistoryGoalEncoder):
                 embedding = (
-                    encoder.embed(detached_goal) if task_goal.requires_grad else embeddings[name]
+                    encoder.embed(detached_goal)
+                    if task_goal.requires_grad and name not in self._nondifferentiable_goals
+                    else embeddings[name]
                 )
                 latent = torch.tanh(encoder.head(embedding, detached_history))
             else:
