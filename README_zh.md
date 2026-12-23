@@ -320,13 +320,24 @@ Muon 使用 `match_rms_adamw` 缩放，因此沿用现有 `algo.lr` 和余弦学
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --backend mjwarp \
-  --ckpt runs/visual_parkour_001/ckpt_100000.pt \
+  --ckpt runs/visual_php5_001/ckpt_020001.pt \
   --mode clock
 
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --backend mjwarp \
   --run_dir runs/visual_parkour_001 \
   --mode commander
+```
+
+`--video_clip` 可填评估 JSON 的 `per_clip` 键名或 test split 的 0-based 索引；正式 rollout 会同步导出该片段的 MP4：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
+  --backend mjwarp \
+  --run_dir runs/visual_parkour_001 \
+  --mode clock \
+  --video_clip 0 \
+  --video_output runs/visual_parkour_001/clock_clip.mp4
 ```
 
 独立评估和视频导出入口支持 `--backend mjwarp`、`--backend mujoco`、`--backend motrix`，默认为 mjwarp：
@@ -363,6 +374,20 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
 如果 `run_config.json` 不存在，评估器回退到默认 LAFAN1 动作库。
 
 打开 <http://localhost:8080>。**Controls** 面板可切换批量网格和单环境视图，并提供暂停、单步及变速控制。Viser 模式默认最多创建 16 个仿真环境；使用 `--num_envs N` 调整实际并行 batch 大小，使用 `--viser_max_envs N` 限制网格中显示的环境数。已结束的环境会装载待播放 clip，动作库全部播放完后循环回放各自分配的 clip。其他选项包括 `--render_spacing`、`--viser_display single`、`--viser_env_idx`、`--start_paused` 和 `--speed`。在终端按 Ctrl+C 停止服务。
+
+视觉跑酷评估的 Viser 模式固定播放一个 test clip，`--viser_clip` 接受评估片段名或 0-based 索引，默认播放第 0 个片段：
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
+  --backend mjwarp \
+  --ckpt runs/visual_parkour_001/ckpt_100000.pt \
+  --mode clock \
+  --viser \
+  --viser_clip 0 \
+  --viser_port 8080
+```
+
+该模式使用单个环境并在片段结束后从头循环。打开 <http://localhost:8080>，可暂停、单步和调整播放速度。
 
 对于远程 GPU 服务器，先执行 `ssh -L 8080:localhost:8080 <server>` 转发端口，再打开浏览器。Viser 用于交互式查看，不会写出 MP4；如需视频文件，请使用下面的视频导出入口。
 

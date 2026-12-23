@@ -326,7 +326,7 @@ Visual checkpoints use the same evaluator and flags. It loads the held-out split
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --backend mjwarp \
-  --ckpt runs/visual_parkour_001/ckpt_100000.pt \
+  --ckpt runs/visual_php5_001/ckpt_020001.pt \
   --mode clock
 
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
@@ -369,6 +369,20 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
 If `run_config.json` is absent, evaluation falls back to the default LAFAN1 library.
 
 Open <http://localhost:8080>. The **Controls** panel switches between the batch grid and a single environment, and provides pause, single-step, and speed controls. Viser mode creates at most 16 simulation environments by default; use `--num_envs N` to change the runtime batch size and `--viser_max_envs N` to cap the number visible in the grid. Finished environments load pending clips and restart their assigned clips after the library is exhausted. Additional options include `--render_spacing`, `--viser_display single`, `--viser_env_idx`, `--start_paused`, and `--speed`. Press Ctrl+C in the terminal to stop the server.
+
+Visual parkour Viser playback uses one environment and one held-out test clip. `--viser_clip` accepts a clip name or zero-based index and defaults to clip 0:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
+  --backend mjwarp \
+  --ckpt runs/visual_parkour_001/ckpt_100000.pt \
+  --mode clock \
+  --viser \
+  --viser_clip 0 \
+  --viser_port 8080
+```
+
+The clip restarts after it ends. Open <http://localhost:8080> to pause, step, or change playback speed.
 
 For a remote GPU server, forward the port before opening the browser: `ssh -L 8080:localhost:8080 <server>`. Viser playback is interactive and does not write an MP4; use the video exporter below for file output.
 

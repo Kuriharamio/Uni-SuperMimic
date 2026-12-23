@@ -99,7 +99,14 @@ def build_deployed_actor(env: Any, checkpoint: Mapping[str, Any]) -> nn.Module:
     return actor
 
 
-def evaluate_checkpoint(env: Any, checkpoint: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
+def evaluate_checkpoint(
+    env: Any,
+    checkpoint: Mapping[str, Any],
+    *,
+    mode: str,
+    video_clip: str | None = None,
+    video_output: str | Path | None = None,
+) -> dict[str, Any]:
     """Evaluate one already-loaded light checkpoint in the requested official mode."""
     if mode not in {"clock", "commander"}:
         raise ValueError("mode must be 'clock' or 'commander'")
@@ -113,7 +120,10 @@ def evaluate_checkpoint(env: Any, checkpoint: Mapping[str, Any], *, mode: str) -
             device=env.device,
             action_clip=action_clip,
         )
-        result = cast(dict[str, Any], evaluate_clock(env, runner))
+        result = cast(
+            dict[str, Any],
+            evaluate_clock(env, runner, video_clip=video_clip, video_output=video_output),
+        )
     else:
         command = getattr(env, "visual_command", None)
         if command is None:
@@ -127,7 +137,12 @@ def evaluate_checkpoint(env: Any, checkpoint: Mapping[str, Any], *, mode: str) -
             device=env.device,
             action_clip=action_clip,
         )
-        result = evaluate_commander(env, commander_runner)
+        result = evaluate_commander(
+            env,
+            commander_runner,
+            video_clip=video_clip,
+            video_output=video_output,
+        )
     result.update(
         {
             "checkpoint_iteration": int(checkpoint["iteration"]),

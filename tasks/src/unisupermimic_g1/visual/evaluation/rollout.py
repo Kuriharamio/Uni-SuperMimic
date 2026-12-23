@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from os import PathLike
 from typing import Any, Protocol, cast
 
 import torch
@@ -392,9 +393,28 @@ def _evaluate(
     data: EvaluationData | None,
     mode: str,
     commander_cfg: CommanderCfg | None = None,
+    video_clip: str | None = None,
+    video_output: str | PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Shared clock/commander rollout using each transition's pre-autoreset ``s1``."""
     data = evaluation_data_from_env(env) if data is None else data
+    if (video_clip is None) != (video_output is None):
+        raise ValueError("video_clip and video_output must be provided together")
+    video_clip_id = None
+    if video_clip is not None:
+        if video_clip in data.names:
+            video_clip_id = data.names.index(video_clip)
+        else:
+            try:
+                video_clip_id = int(video_clip)
+            except ValueError as exc:
+                raise ValueError(
+                    f"video clip {video_clip!r} is not a clip name or zero-based clip index"
+                ) from exc
+            if not 0 <= video_clip_id < len(data.names):
+                raise ValueError(
+                    f"video clip index must be in [0, {len(data.names) - 1}], got {video_clip_id}"
+                )
     if data.split != "test":
         raise ValueError("official evaluation only accepts the held-out test split")
     if not hasattr(env, "reset_to_frames"):
@@ -442,6 +462,19 @@ def _evaluate(
         record = state.info[STATE_KEY]
         if not torch.equal(record["f"].to(device), chunk.starts):
             raise RuntimeError("environment did not reset to the requested clip-first frames")
+        video_row = None
+        video_recorder = None
+        if video_clip_id is not None and lo <= video_clip_id < lo + valid_count:
+            from .video import ParkourClipVideoRecorder
+
+            video_row = video_clip_id - lo
+            video_recorder = ParkourClipVideoRecorder(
+                env,
+                data,
+                clip_id=video_clip_id,
+                env_index=video_row,
+                output=cast(str | PathLike[str], video_output),
+            )
         policy.restart(record)
 
         initial = _record_positions(mdp, record)
@@ -481,6 +514,12 @@ def _evaluate(
                 raise RuntimeError("transition frame does not match the requested rollout frame")
 
             step_active = chunk.active.clone()
+            if (
+                video_recorder is not None
+                and video_row is not None
+                and bool(step_active[video_row])
+            ):
+                video_recorder.append_transition(transition["s1"][video_row])
             landing = mdp.codec.unflatten(transition["s1"])
             requested = torch.minimum(transition_frames + 1, chunk.starts + chunk.lengths - 1)
             off = _official_off_feet(mdp, landing, requested)
@@ -513,6 +552,9 @@ def _evaluate(
                     (ending & expired & ~reached & ~hard & ~env_done).nonzero().flatten().tolist()
                 ):
                     chunk.end_reason[row] = "time_limit"
+
+        if video_recorder is not None:
+            video_recorder.render()
 
         remaining = chunk.active.nonzero().flatten()
         if remaining.numel():
@@ -581,9 +623,21 @@ def evaluate_clock(
     policy: EvaluationPolicy,
     *,
     data: EvaluationData | None = None,
+    video_clip: str | None = None,
+    video_output: str | PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Play every held-out clip once with its recorded clock commands."""
-    return cast(dict[str, Any], _evaluate(env, policy, data=data, mode="clock"))
+    return cast(
+        dict[str, Any],
+        _evaluate(
+            env,
+            policy,
+            data=data,
+            mode="clock",
+            video_clip=video_clip,
+            video_output=video_output,
+        ),
+    )
 
 
 def evaluate_commander(
@@ -592,12 +646,22 @@ def evaluate_commander(
     *,
     cfg: CommanderCfg | None = None,
     data: EvaluationData | None = None,
+    video_clip: str | None = None,
+    video_output: str | PathLike[str] | None = None,
 ) -> dict[str, Any]:
     """Play every held-out clip with official robot-progress steering."""
     cfg = cfg or CommanderCfg()
     return cast(
         dict[str, Any],
-        _evaluate(env, policy, data=data, mode="commander", commander_cfg=cfg),
+        _evaluate(
+            env,
+            policy,
+            data=data,
+            mode="commander",
+            commander_cfg=cfg,
+            video_clip=video_clip,
+            video_output=video_output,
+        ),
     )
 
 

@@ -613,10 +613,22 @@ def _argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset", choices=("php5", "parkour16"), default=None)
     parser.add_argument("--output", type=Path, help="optional JSON result path")
     parser.add_argument(
+        "--video_clip",
+        help="held-out clip name or zero-based clip index to export as an MP4",
+    )
+    parser.add_argument(
+        "--video_output",
+        type=Path,
+        help="MP4 output path; requires --video_clip",
+    )
+    parser.add_argument(
         "--num_envs",
         type=int,
         default=None,
-        help="maximum parallel environments; defaults to min(clip count, 16384), or 16 with Viser",
+        help=(
+            "maximum parallel environments; defaults to min(clip count, 16384), or 16 with "
+            "tracking Viser (visual parkour Viser uses one)"
+        ),
     )
     parser.add_argument(
         "--backend", choices=SUPPORTED_BACKENDS, default="mjwarp", help="Simulation backend"
@@ -626,8 +638,14 @@ def _argument_parser() -> argparse.ArgumentParser:
         default="auto",
         help="policy inference device; auto selects MPS for CPU environments on macOS",
     )
-    parser.add_argument("--viser", action="store_true", help="serve batched playback in a browser")
+    parser.add_argument(
+        "--viser", action="store_true", help="serve interactive playback in a browser"
+    )
     parser.add_argument("--viser_port", type=int, default=8080)
+    parser.add_argument(
+        "--viser_clip",
+        help="visual parkour test clip name or zero-based index to play in Viser (default: 0)",
+    )
     parser.add_argument("--viser_max_envs", type=int, default=16, help="maximum visible envs")
     parser.add_argument("--viser_env_idx", type=int, default=0, help="initial single-view env slot")
     parser.add_argument("--viser_display", choices=("all", "single"), default="all")
@@ -654,8 +672,14 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.ckpt is None and args.run_dir is None:
         parser.error("one of --run_dir or --ckpt is required")
+    if (args.video_clip is None) != (args.video_output is None):
+        parser.error("--video_clip and --video_output must be provided together")
     if args.viser and args.ckpt is None:
         parser.error("--viser requires --ckpt")
+    if args.viser_clip is not None and not args.viser:
+        parser.error("--viser_clip requires --viser")
+    if args.viser and args.video_clip is not None:
+        parser.error("--viser and MP4 export cannot be used together")
     run_dir = args.ckpt.parent if args.ckpt is not None else args.run_dir
     checkpoint = (
         torch.load(args.ckpt, map_location="cpu", weights_only=True)
@@ -675,6 +699,10 @@ def main(argv: list[str] | None = None) -> None:
             )
         )
     visual_run = visual_run or (checkpoint is not None and is_visual_checkpoint(checkpoint))
+    if not visual_run and args.video_clip is not None:
+        parser.error("--video_clip is only supported by visual parkour evaluation")
+    if not visual_run and args.viser_clip is not None:
+        parser.error("--viser_clip is only supported by visual parkour evaluation")
     if visual_run and args.ckpt is None:
         candidates = sorted(
             run_dir.glob("ckpt_[0-9]*.pt"),
@@ -689,15 +717,17 @@ def main(argv: list[str] | None = None) -> None:
         checkpoint = torch.load(args.ckpt, map_location="cpu", weights_only=True)
         run_dir = args.ckpt.parent
     if visual_run:
-        if args.viser:
-            parser.error("--viser is not supported by visual parkour evaluation")
+        if args.viser and args.num_envs not in (None, 1):
+            parser.error("visual parkour Viser playback requires --num_envs 1")
+        num_envs = 1 if args.viser else args.num_envs
+        default_num_envs = 1 if args.viser else DEFAULT_EVAL_NUM_ENVS
         run_config_path = run_dir / "run_config.json"
         if run_config_path.is_file():
             env = make_eval_env(
                 run_dir,
                 backend=args.backend,
-                num_envs=args.num_envs,
-                default_num_envs=DEFAULT_EVAL_NUM_ENVS,
+                num_envs=num_envs,
+                default_num_envs=default_num_envs,
             )
         else:
             from hydra import compose, initialize_config_dir
@@ -728,13 +758,35 @@ def main(argv: list[str] | None = None) -> None:
                 run_dir,
                 synthetic_payload,
                 backend=args.backend,
-                num_envs=args.num_envs,
-                default_num_envs=DEFAULT_EVAL_NUM_ENVS,
+                num_envs=num_envs,
+                default_num_envs=default_num_envs,
             )
         try:
+            if args.viser:
+                from unisupermimic_g1.visual.evaluation.viser import run_visual_parkour_viser
+
+                run_visual_parkour_viser(
+                    env,
+                    checkpoint,
+                    mode=args.mode,
+                    clip=args.viser_clip or "0",
+                    port=args.viser_port,
+                    max_visible_envs=1,
+                    display_mode=args.viser_display,
+                    render_spacing=args.render_spacing,
+                    start_paused=args.start_paused,
+                    speed=args.speed,
+                )
+                return
             from unisupermimic_g1.visual.scripts.evaluate import evaluate_checkpoint
 
-            result = evaluate_checkpoint(env, checkpoint, mode=args.mode)
+            result = evaluate_checkpoint(
+                env,
+                checkpoint,
+                mode=args.mode,
+                video_clip=args.video_clip,
+                video_output=args.video_output,
+            )
             if args.output is not None:
                 args.output.expanduser().parent.mkdir(parents=True, exist_ok=True)
                 args.output.expanduser().write_text(
