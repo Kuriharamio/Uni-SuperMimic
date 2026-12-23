@@ -329,15 +329,14 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --mode commander
 ```
 
-`--video_clip` 可填评估 JSON 的 `per_clip` 键名或 test split 的 0-based 索引；正式 rollout 会同步导出该片段的 MP4：
+`--video_clip` 可填评估 JSON 的 `per_clip` 键名或 test split 的 0-based 索引。省略 `--video_output` 时，MP4 默认保存在对应 run 目录，命名为 `<run目录名>_<mode>_<video_clip>.mp4`；也可以用 `--video_output` 指定其他路径：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --backend mjwarp \
   --run_dir runs/visual_parkour_001 \
   --mode clock \
-  --video_clip 0 \
-  --video_output runs/visual_parkour_001/clock_clip.mp4
+  --video_clip 0
 ```
 
 独立评估和视频导出入口支持 `--backend mjwarp`、`--backend mujoco`、`--backend motrix`，默认为 mjwarp：
@@ -387,7 +386,7 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --viser_port 8080
 ```
 
-该模式使用单个环境并在片段结束后从头循环。打开 <http://localhost:8080>，可暂停、单步和调整播放速度。
+该模式使用单个环境并在片段结束后从头循环。Controls 面板可用 **Previous Clip** 和 **Next Clip** 切换片段，也可暂停、单步和调整播放速度。打开 <http://localhost:8080> 查看。
 
 对于远程 GPU 服务器，先执行 `ssh -L 8080:localhost:8080 <server>` 转发端口，再打开浏览器。Viser 用于交互式查看，不会写出 MP4；如需视频文件，请使用下面的视频导出入口。
 

@@ -619,7 +619,7 @@ def _argument_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--video_output",
         type=Path,
-        help="MP4 output path; requires --video_clip",
+        help=("MP4 output path; defaults to <run_dir>/<run_dir_name>_<mode>_<video_clip>.mp4"),
     )
     parser.add_argument(
         "--num_envs",
@@ -672,8 +672,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.ckpt is None and args.run_dir is None:
         parser.error("one of --run_dir or --ckpt is required")
-    if (args.video_clip is None) != (args.video_output is None):
-        parser.error("--video_clip and --video_output must be provided together")
+    if args.video_clip is None and args.video_output is not None:
+        parser.error("--video_output requires --video_clip")
     if args.viser and args.ckpt is None:
         parser.error("--viser requires --ckpt")
     if args.viser_clip is not None and not args.viser:
@@ -719,6 +719,8 @@ def main(argv: list[str] | None = None) -> None:
     if visual_run:
         if args.viser and args.num_envs not in (None, 1):
             parser.error("visual parkour Viser playback requires --num_envs 1")
+        if args.video_clip is not None and args.video_output is None:
+            args.video_output = run_dir / f"{run_dir.name}_{args.mode}_{args.video_clip}.mp4"
         num_envs = 1 if args.viser else args.num_envs
         default_num_envs = 1 if args.viser else DEFAULT_EVAL_NUM_ENVS
         run_config_path = run_dir / "run_config.json"

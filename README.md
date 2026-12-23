@@ -335,6 +335,16 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --mode commander
 ```
 
+For a visual parkour clip, add `--video_clip` with a clip name or zero-based test-split index. The MP4 defaults to `<run_dir>/<run_dir_name>_<mode>_<video_clip>.mp4`; pass `--video_output` to choose another path:
+
+```bash
+CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
+  --backend mjwarp \
+  --run_dir runs/visual_parkour_001 \
+  --mode clock \
+  --video_clip 0
+```
+
 The standalone evaluator and video exporter accept `--backend mjwarp`, `--backend mujoco`, or `--backend motrix` and default to mjwarp:
 
 ```bash
@@ -382,7 +392,7 @@ CUDA_VISIBLE_DEVICES=0 uv run unisupermimic-eval \
   --viser_port 8080
 ```
 
-The clip restarts after it ends. Open <http://localhost:8080> to pause, step, or change playback speed.
+The clip restarts after it ends. The **Controls** panel has **Previous Clip** and **Next Clip** buttons, plus pause, step, and speed controls. Open <http://localhost:8080> to view it.
 
 For a remote GPU server, forward the port before opening the browser: `ssh -L 8080:localhost:8080 <server>`. Viser playback is interactive and does not write an MP4; use the video exporter below for file output.
 

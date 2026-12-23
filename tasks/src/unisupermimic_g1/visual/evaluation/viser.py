@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import tempfile
+import threading
 from os import PathLike
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ class VisualParkourPlaybackSession:
         data: EvaluationData,
         policy: Any,
         *,
+        model_path: Path,
         clip_id: int,
         mode: str,
     ) -> None:
@@ -62,7 +64,10 @@ class VisualParkourPlaybackSession:
         self.env = playback_env
         self._data = data
         self._policy = policy
+        self._model_path = model_path
         self._clip_id = clip_id
+        self._requested_clip_id = clip_id
+        self._clip_request_lock = threading.Lock()
         self._mode = mode
         self._device = torch.device(env.device)
         self._clip_ids = torch.tensor([clip_id], dtype=torch.long, device=self._device)
@@ -72,6 +77,33 @@ class VisualParkourPlaybackSession:
         self._terminal_snapshot: np.ndarray | None = None
         self._step_count = 0
         self._pending_reset = False
+        self._scene_dirty = False
+
+    def shift_clip(self, offset: int) -> str:
+        """Queue a wrapped clip change from the Viser controls."""
+        with self._clip_request_lock:
+            self._requested_clip_id = (self._requested_clip_id + int(offset)) % len(
+                self._data.names
+            )
+            return self._data.names[self._requested_clip_id]
+
+    def _apply_clip_request(self) -> None:
+        with self._clip_request_lock:
+            clip_id = self._requested_clip_id
+        if clip_id == self._clip_id:
+            return
+        self._clip_id = clip_id
+        self._clip_ids = torch.tensor([clip_id], dtype=torch.long, device=self._device)
+        self._chunk = _new_chunk(self._data, self._clip_ids, 1, self._device)
+        _save_variant8_model(self._env, self._data, clip_id, self._model_path)
+        self.reset()
+        self._scene_dirty = True
+
+    def refresh_playback_scene(self) -> bool:
+        """Tell the Viser loop to rebuild static meshes after a clip switch."""
+        dirty = self._scene_dirty
+        self._scene_dirty = False
+        return dirty
 
     def _configure_policy(self) -> None:
         if self._mode != "commander":
@@ -151,6 +183,7 @@ class VisualParkourPlaybackSession:
         )
 
     def advance(self, controls: Any) -> bool:
+        self._apply_clip_request()
         if not controls.consume_step_permission():
             return False
         self.step_once()
@@ -259,6 +292,7 @@ def run_visual_parkour_viser(
             playback_env,
             data,
             policy,
+            model_path=model_path,
             clip_id=clip_id,
             mode=mode,
         )
