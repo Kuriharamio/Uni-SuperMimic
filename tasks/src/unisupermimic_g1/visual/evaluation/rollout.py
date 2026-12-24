@@ -7,10 +7,11 @@ from dataclasses import dataclass
 from os import PathLike
 from typing import Any, Protocol, cast
 
+import numpy as np
 import torch
 import torch.nn as nn
 
-from unisupermimic import ObservationHistory
+from unisupermimic import ActorRunner, ObservationHistory
 from unisupermimic.contracts import (
     STATE_KEY,
     TRANSITION_KEY,
@@ -57,6 +58,51 @@ class CommanderEvaluationPolicy(EvaluationPolicy, Protocol):
     ) -> None: ...
 
 
+class VisualActorRunner(ActorRunner):
+    """Actor runner that retains the exact depth goal used for its last action."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.last_goal: torch.Tensor | None = None
+        super().__init__(*args, **kwargs)
+
+    def _goal(self, record: Mapping[str, torch.Tensor]) -> torch.Tensor | None:
+        goal = super()._goal(record)
+        self.last_goal = None if goal is None else goal.detach()
+        return goal
+
+
+def camera_rgb_from_policy(policy: Any, env_index: int = 0) -> np.ndarray | None:
+    """Convert the last policy depth goal to an RGB image for playback output."""
+    goal = getattr(policy, "last_goal", None)
+    mdp = getattr(policy, "mdp", None)
+    depth = getattr(mdp, "depth", None)
+    config = getattr(depth, "config", None)
+    if not isinstance(goal, torch.Tensor) or config is None:
+        return None
+    if not 0 <= env_index < goal.shape[0]:
+        raise IndexError(f"env_index must be in [0, {goal.shape[0] - 1}]")
+
+    pixels = int(depth.num_pixels)
+    start = int(goal.shape[-1]) - 15 - pixels
+    if start < 0:
+        raise ValueError("visual policy goal does not contain a depth image")
+    image = goal[env_index, start : start + pixels]
+    if image.numel() != int(config.height) * int(config.width):
+        raise ValueError("visual policy depth image does not match its configured shape")
+    grayscale = (
+        image.reshape(int(config.height), int(config.width))
+        .detach()
+        .to(device="cpu", dtype=torch.float32)
+        .add(0.5)
+        .clamp(0.0, 1.0)
+        .mul(255.0)
+        .round()
+        .to(torch.uint8)
+        .numpy()
+    )
+    return np.repeat(grayscale[..., None], 3, axis=-1)
+
+
 class CommanderActorRunner:
     """Run the vision actor with official robot-progress commands and reference."""
 
@@ -83,6 +129,7 @@ class CommanderActorRunner:
         self.starts = torch.zeros(num_envs, dtype=torch.long, device=self.device)
         self.route_frame = torch.zeros_like(self.starts)
         self.command_index = torch.zeros_like(self.starts)
+        self.last_goal: torch.Tensor | None = None
 
     def configure(
         self,
@@ -134,6 +181,7 @@ class CommanderActorRunner:
             raise ValueError("commander requires a visual goal ending in a 15D direction command")
         goal = goal.to(self.device).clone()
         goal[:, -15:] = torch.nn.functional.one_hot(index, 15).to(goal.dtype)
+        self.last_goal = goal.detach()
         if getattr(self.actor, "uses_aux", False):
             actor_with_aux = cast(Any, self.actor)
             output = actor_with_aux(history, goal, aux)
@@ -519,6 +567,14 @@ def _evaluate(
                 and video_row is not None
                 and bool(step_active[video_row])
             ):
+                camera_image = camera_rgb_from_policy(policy, video_row)
+                if camera_image is not None:
+                    video_recorder.set_current_camera_image(camera_image)
+            if (
+                video_recorder is not None
+                and video_row is not None
+                and bool(step_active[video_row])
+            ):
                 video_recorder.append_transition(transition["s1"][video_row])
             landing = mdp.codec.unflatten(transition["s1"])
             requested = torch.minimum(transition_frames + 1, chunk.starts + chunk.lengths - 1)
@@ -675,6 +731,8 @@ __all__ = [
     "EvaluationPolicy",
     "GOAL_RADIUS_METRES",
     "OFFICIAL_VARIANT",
+    "VisualActorRunner",
+    "camera_rgb_from_policy",
     "evaluate_clock",
     "evaluate_commander",
     "evaluation_data_from_env",

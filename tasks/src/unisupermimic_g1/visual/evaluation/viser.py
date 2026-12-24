@@ -13,7 +13,6 @@ from typing import Any
 import numpy as np
 import torch
 
-from unisupermimic import ActorRunner
 from unisupermimic.contracts import STATE_KEY, TRANSITION_KEY
 
 from .commander import CommanderCfg
@@ -21,9 +20,11 @@ from .rollout import (
     OFFICIAL_VARIANT,
     CommanderActorRunner,
     EvaluationData,
+    VisualActorRunner,
     _new_chunk,
     _reference_frames,
     _reset_to_variant,
+    camera_rgb_from_policy,
     evaluation_data_from_env,
 )
 
@@ -76,6 +77,7 @@ class VisualParkourPlaybackSession:
         self._current: dict[str, torch.Tensor] | None = None
         self._initial_snapshot: np.ndarray | None = None
         self._terminal_snapshot: np.ndarray | None = None
+        self._camera_image: np.ndarray | None = None
         self._step_count = 0
         self._pending_reset = False
         self._scene_dirty = False
@@ -134,6 +136,9 @@ class VisualParkourPlaybackSession:
             variant_count=self._data.terrain_boxes.shape[1],
         )
         self._current = state.info[STATE_KEY]
+        if hasattr(self._policy, "last_goal"):
+            self._policy.last_goal = None
+        self._camera_image = None
         self._policy.restart(self._current)
         self._initial_snapshot = np.asarray(
             self._env.get_physics_state_snapshot(), dtype=np.float32
@@ -168,6 +173,7 @@ class VisualParkourPlaybackSession:
         if self._current is None:
             raise RuntimeError("playback session must be reset before stepping")
         action = self._policy.act(self._current)
+        self._camera_image = camera_rgb_from_policy(self._policy)
         state = self._env.step(action.to(self._device))
         transition = state.info[TRANSITION_KEY]
         self._current = state.info[STATE_KEY]
@@ -199,6 +205,10 @@ class VisualParkourPlaybackSession:
         if self._terminal_snapshot is not None:
             return self._terminal_snapshot.copy()
         return self._env.get_physics_state_snapshot()
+
+    @property
+    def camera_image(self) -> np.ndarray | None:
+        return self._camera_image
 
     @property
     def info(self) -> dict[str, Any]:
@@ -276,6 +286,17 @@ def _run_visual_parkour_viser_session(
         previous_clip_button = server.gui.add_button("Previous Clip")
         next_clip_button = server.gui.add_button("Next Clip")
 
+    depth_config = env.supermimic_mdp.depth.config
+    camera_placeholder = np.zeros(
+        (int(depth_config.height) * 3, int(depth_config.width) * 3, 3), dtype=np.uint8
+    )
+    with server.gui.add_folder("Camera", expand_by_default=True):
+        camera_image_handle = server.gui.add_image(
+            camera_placeholder,
+            label="RayCamera depth",
+            format="jpeg",
+        )
+
     with server.gui.add_folder("Controls", expand_by_default=True):
         display_dropdown = server.gui.add_dropdown(
             "Display",
@@ -341,10 +362,16 @@ def _run_visual_parkour_viser_session(
             while True:
                 t0 = time.perf_counter()
                 controls.set_speed(float(speed_slider.value))
-                session.advance(controls)
-                if session.refresh_playback_scene():
+                advanced = session.advance(controls)
+                scene_dirty = session.refresh_playback_scene()
+                if scene_dirty:
                     scene_state["scene"].close()
                     scene_state = _build_scene()
+                    camera_image_handle.image = camera_placeholder
+                if advanced and session.camera_image is not None:
+                    camera_image_handle.image = np.repeat(
+                        np.repeat(session.camera_image, 3, axis=0), 3, axis=1
+                    )
                 snapshot = session.physics_state()
                 scene_state["applier"].apply(snapshot[0], scene_state["data"])
                 scene_state["scene"].update(scene_state["data"])
@@ -391,7 +418,7 @@ def run_visual_parkour_viser(
     actor = build_deployed_actor(env, checkpoint)
     action_clip = checkpoint["config"].get("action_clip")
     if mode == "clock":
-        policy: Any = ActorRunner(
+        policy: Any = VisualActorRunner(
             actor,
             env.supermimic_mdp,
             env.num_envs,

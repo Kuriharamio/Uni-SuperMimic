@@ -17,11 +17,17 @@ from typing import Any, cast
 import torch
 import torch.nn as nn
 
-from unisupermimic import ALGORITHM, CHECKPOINT_FORMAT, ActorRunner, SuperMimicConfig
+from unisupermimic import ALGORITHM, CHECKPOINT_FORMAT, SuperMimicConfig
 from unisupermimic.contracts import spec_mismatches, task_spec
 from unisupermimic_g1.architectures import actor_factory_for_spec, model_spec_from_checkpoint
 
-from ..evaluation import CommanderActorRunner, CommanderCfg, evaluate_clock, evaluate_commander
+from ..evaluation import (
+    CommanderActorRunner,
+    CommanderCfg,
+    VisualActorRunner,
+    evaluate_clock,
+    evaluate_commander,
+)
 from .train import _load_factory
 
 _LIGHT_CHECKPOINT = re.compile(r"ckpt_[0-9]+[.]pt$")
@@ -113,7 +119,7 @@ def evaluate_checkpoint(
     actor = build_deployed_actor(env, checkpoint)
     action_clip = checkpoint["config"].get("action_clip")
     if mode == "clock":
-        runner = ActorRunner(
+        runner = VisualActorRunner(
             actor,
             env.supermimic_mdp,
             env.num_envs,

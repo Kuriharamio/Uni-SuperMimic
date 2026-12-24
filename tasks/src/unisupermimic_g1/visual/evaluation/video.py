@@ -53,6 +53,7 @@ class ParkourClipVideoRecorder:
             raise ValueError("physics-state snapshot does not match its declared layout")
         self._initial = states[env_index].copy()
         self._snapshots = [self._initial[None, :]]
+        self._camera_images: list[np.ndarray | None] = [None]
         self._step_count = 0
         self._model = env.get_playback_model(env_index)
         self._boxes = data.terrain_boxes[clip_id, OFFICIAL_VARIANT].detach().to("cpu").numpy()
@@ -80,6 +81,14 @@ class ParkourClipVideoRecorder:
         snapshot[qpos_start:qvel_start] = qpos
         snapshot[qvel_start : qvel_start + int(self._layout.nv)] = qvel
         self._snapshots.append(snapshot[None, :])
+        self._camera_images.append(None)
+
+    def set_current_camera_image(self, image: np.ndarray) -> None:
+        """Attach a policy depth image to the currently selected physics frame."""
+        image = np.asarray(image)
+        if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8:
+            raise ValueError("camera image must be an RGB uint8 array")
+        self._camera_images[-1] = image.copy()
 
     def render(self) -> Path:
         """Render the collected trajectory against its variant-8 box scene."""
@@ -89,8 +98,10 @@ class ParkourClipVideoRecorder:
 
         stride = max(1, round(1.0 / (self._fps * float(self._data.control_dt))))
         snapshots = self._snapshots[::stride]
+        camera_images = self._camera_images[::stride]
         if snapshots[-1] is not self._snapshots[-1]:
             snapshots = [*snapshots, self._snapshots[-1]]
+            camera_images = [*camera_images, self._camera_images[-1]]
 
         self.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="unisupermimic-parkour-video-") as temp_dir:
@@ -127,8 +138,63 @@ class ParkourClipVideoRecorder:
             )
         if not frames:
             raise RuntimeError("visual parkour video rendering produced no frames")
+        camera_images = self._fill_missing_camera_images(camera_images)
+        frames = [
+            self._overlay_camera_image(frame, image)
+            for frame, image in zip(frames, camera_images, strict=True)
+        ]
         write_playback_video(str(self.output), frames, fps=self._fps)
         return self.output
+
+    @staticmethod
+    def _fill_missing_camera_images(
+        images: list[np.ndarray | None],
+    ) -> list[np.ndarray | None]:
+        last_image = next((image for image in images if image is not None), None)
+        if last_image is None:
+            return images
+        filled: list[np.ndarray | None] = []
+        for image in images:
+            if image is not None:
+                last_image = image
+            filled.append(last_image)
+        return filled
+
+    @staticmethod
+    def _overlay_camera_image(frame: np.ndarray, image: np.ndarray | None) -> np.ndarray:
+        """Place the RayCamera depth image over the upper-right corner of a frame."""
+        frame = np.asarray(frame).copy()
+        if image is None:
+            return frame
+        height, width = frame.shape[:2]
+        margin = 16
+        border = 4
+        target_width = min(260, width - 2 * (margin + border))
+        target_height = max(1, round(target_width * image.shape[0] / image.shape[1]))
+        if target_width <= 0 or target_height + 2 * (margin + border) > height:
+            return frame
+
+        y_indices = np.minimum(
+            (np.arange(target_height) * image.shape[0] / target_height).astype(np.int64),
+            image.shape[0] - 1,
+        )
+        x_indices = np.minimum(
+            (np.arange(target_width) * image.shape[1] / target_width).astype(np.int64),
+            image.shape[1] - 1,
+        )
+        resized = image[y_indices[:, None], x_indices[None, :]]
+        x0 = width - margin - target_width - 2 * border
+        y0 = margin
+        frame[y0 : y0 + target_height + 2 * border, x0 : x0 + target_width + 2 * border] = (
+            20,
+            20,
+            20,
+        )
+        frame[
+            y0 + border : y0 + border + target_height,
+            x0 + border : x0 + border + target_width,
+        ] = resized
+        return frame
 
     def _load_model(self, mujoco: Any, copy_path: Path) -> Any:
         source = self._model
