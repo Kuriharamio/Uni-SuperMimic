@@ -978,12 +978,20 @@ def visual_ray_scan(env: Any) -> torch.Tensor:
     renderer.bind(term)
     mdp = cast(VisualParkourMdp, command.mdp)
     start = int(round(env.num_envs * mdp.motion_share))
+    if env._learner_owns_goal_collection:
+        value = getattr(term, "_learner_zero_ray_distance", None)
+        shape = (env.num_envs, _RAY_PATTERN.pattern.ray_count)
+        if value is None or value.shape != shape or value.device != env.device:
+            value = torch.zeros(shape, dtype=torch.float32, device=env.device)
+            term._learner_zero_ray_distance = value
+        command.ray_distance = value
+        return value
     value = torch.zeros(
         (env.num_envs, _RAY_PATTERN.pattern.ray_count),
         dtype=torch.float32,
         device=env.device,
     )
-    if start < env.num_envs and not env._learner_owns_goal_collection:
+    if start < env.num_envs:
         aux = command.sensor_aux[start:]
         joint = command.sensor_joint[start:]
         zeros3 = torch.zeros_like(aux[:, :3])

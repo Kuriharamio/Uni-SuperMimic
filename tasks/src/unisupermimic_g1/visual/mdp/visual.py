@@ -101,6 +101,10 @@ class VisualParkourMdp(MdpBase):
         if isinstance(motion_share, bool) or not 0.0 <= float(motion_share) <= 1.0:
             raise ValueError("motion_share must be in [0, 1]")
         self.motion_share = float(motion_share)
+        self._goal_depth_buffer: torch.Tensor | None = None
+        self._goal_depth_buffer_signature: (
+            tuple[int, int, torch.device, torch.dtype, int] | None
+        ) = None
         self._last_critic_features: torch.Tensor | None = None
         self._publish_critic_features = True
         self._manager_reward_fn: Any | None = None
@@ -181,7 +185,18 @@ class VisualParkourMdp(MdpBase):
         batch = aux["f"].shape[0]
         vision_start = int(round(batch * self.motion_share))
         ray_distance = aux.get("ray_distance")
-        depth = state[0].new_zeros(batch, int(self.depth.num_pixels))
+        depth_signature = (
+            batch,
+            int(self.depth.num_pixels),
+            state[0].device,
+            state[0].dtype,
+            vision_start,
+        )
+        if self._goal_depth_buffer_signature != depth_signature:
+            self._goal_depth_buffer = state[0].new_zeros(batch, int(self.depth.num_pixels))
+            self._goal_depth_buffer_signature = depth_signature
+        depth = self._goal_depth_buffer
+        assert depth is not None
         if vision_start < batch:
             if ray_distance is None:
                 if self.ray_renderer is None:
