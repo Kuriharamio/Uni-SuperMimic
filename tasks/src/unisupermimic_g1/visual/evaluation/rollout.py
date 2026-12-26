@@ -173,6 +173,7 @@ class CommanderActorRunner:
         step_frame = torch.minimum(frame, (self.commander.last - 1).clamp(min=0))
         evaluation_frames = self.starts + step_frame
         self.command.set_evaluation_frames(evaluation_frames)
+        record["f"].copy_(evaluation_frames)
         patched = {**record, "f": evaluation_frames}
         aux = self._aux(patched)
         history = self.history.push(self._observation(patched))
