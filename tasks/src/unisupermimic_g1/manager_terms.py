@@ -1192,7 +1192,8 @@ def supermimic_goal(
 def supermimic_reward(env: ManagerBasedRlEnv, command_name: str = "motion") -> torch.Tensor:
     command = _command(env, command_name)
     reward = getattr(command.mdp, "manager_reward", command.mdp.reward)
-    if getattr(command, "_manager_state_cache_step", None) == env.common_step_counter:
+    env_step = getattr(env, "common_step_counter", None)
+    if env_step is not None and getattr(command, "_manager_state_cache_step", None) == env_step:
         state = command._manager_state_cache
     else:
         state = command.state()
@@ -1212,7 +1213,8 @@ def supermimic_termination(env: ManagerBasedRlEnv, command_name: str = "motion")
         return torch.zeros_like(command.f, dtype=torch.bool)
     state = command.state()
     command._manager_state_cache = state
-    command._manager_state_cache_step = env.common_step_counter
+    env_step = getattr(env, "common_step_counter", None)
+    command._manager_state_cache_step = env_step
     termination = getattr(command.mdp, "manager_termination", command.mdp.termination)
     return termination(state, MDP.aux(command.f + 1))
 

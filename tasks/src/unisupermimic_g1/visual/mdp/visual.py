@@ -203,14 +203,20 @@ class VisualParkourMdp(MdpBase):
                     raise RuntimeError("visual goal rows require an external RayCamera renderer")
                 vision_state = self._delayed_sensor_state(aux, vision_start)
                 env_ids = torch.arange(vision_start, batch, device=aux["f"].device)
-                vision_distance = self.ray_renderer(
-                    vision_state,
-                    aux["terrain_id"][vision_start:],
-                    env_ids=env_ids,
-                    env_start=vision_start,
-                    camera_noise=aux["camera_noise"][vision_start:],
-                    copy_result=False,
-                )
+                if getattr(self.ray_renderer, "supports_contiguous_env_start", False):
+                    vision_distance = self.ray_renderer(
+                        vision_state,
+                        aux["terrain_id"][vision_start:],
+                        env_start=vision_start,
+                        camera_noise=aux["camera_noise"][vision_start:],
+                        copy_result=False,
+                    )
+                else:
+                    vision_distance = self.ray_renderer(
+                        vision_state,
+                        aux["terrain_id"][vision_start:],
+                        env_ids=env_ids,
+                    )
             else:
                 vision_distance = ray_distance[vision_start:]
             depth[vision_start:] = self.depth.process_suffix(
